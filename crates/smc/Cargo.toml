@@ -1,0 +1,16 @@
+[package]
+name = "indodax-smc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Port Rust indikator Smart Money Concepts [LuxAlgo] untuk mesin sinyal bot"
+
+[dependencies]
+rust_decimal.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rust_decimal.workspace = true

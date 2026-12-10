@@ -1,0 +1,49 @@
+[workspace]
+resolver = "3"
+members = ["crates/api", "crates/smc", "crates/strategy", "crates/risk", "crates/storage", "crates/engine", "crates/tui", "crates/app"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.85"
+license = "CC-BY-NC-SA-4.0"
+authors = ["Tim Bot Indodax SMC"]
+
+[workspace.dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+rust_decimal = { version = "1.43.0", features = ["serde-with-str", "maths"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "net", "signal", "fs", "io-util"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["gzip", "json", "charset", "query", "native-tls"] }
+tokio-tungstenite = { version = "0.30.0", features = ["connect", "native-tls"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+hmac = "0.13.0"
+sha2 = "0.11.0"
+hex = "0.4.3"
+zeroize = { version = "1.9.2", features = ["derive"] }
+thiserror = "2.0.21"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+rusqlite = { version = "0.40.2", features = ["bundled"] }
+ratatui = { version = "0.29.0", features = ["crossterm"] }
+crossterm = "0.28.1"
+toml = "0.9.8"
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+csv = "1.4.0"
+clap = { version = "4.6.10", features = ["derive"] }
+url = "2.5.9"
+
+[profile.dev]
+debug = 0
+incremental = false
+
+[profile.test]
+debug = 0
+incremental = false
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

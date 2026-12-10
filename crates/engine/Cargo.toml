@@ -1,0 +1,23 @@
+[package]
+name = "indodax-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+indodax-api = { path = "../api", version = "1.0.0" }
+indodax-smc = { path = "../smc", version = "1.0.0" }
+indodax-strategy = { path = "../strategy", version = "1.0.0" }
+indodax-risk = { path = "../risk", version = "1.0.0" }
+indodax-storage = { path = "../storage", version = "1.0.0" }
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+csv.workspace = true
+chrono.workspace = true
+futures-util.workspace = true

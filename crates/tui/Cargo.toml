@@ -1,0 +1,19 @@
+[package]
+name = "indodax-tui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+indodax-api = { path = "../api", version = "1.0.0" }
+indodax-engine = { path = "../engine", version = "1.0.0" }
+indodax-storage = { path = "../storage", version = "1.0.0" }
+indodax-smc = { path = "../smc", version = "1.0.0" }
+rust_decimal.workspace = true
+tokio.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+chrono.workspace = true
+thiserror.workspace = true

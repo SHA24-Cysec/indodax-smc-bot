@@ -1,0 +1,30 @@
+[package]
+name = "indodax-bot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "indodax-smc-bot"
+path = "src/main.rs"
+
+[dependencies]
+indodax-api = { path = "../api", version = "1.0.0" }
+indodax-smc = { path = "../smc", version = "1.0.0" }
+indodax-strategy = { path = "../strategy", version = "1.0.0" }
+indodax-risk = { path = "../risk", version = "1.0.0" }
+indodax-storage = { path = "../storage", version = "1.0.0" }
+indodax-engine = { path = "../engine", version = "1.0.0" }
+indodax-tui = { path = "../tui", version = "1.0.0" }
+rust_decimal.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tokio.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+thiserror.workspace = true

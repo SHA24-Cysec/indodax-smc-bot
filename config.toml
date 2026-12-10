@@ -1,0 +1,101 @@
+mode = "paper"
+data_dir = "data"
+
+[api]
+public_base_url = "https://indodax.com"
+private_base_url = "https://api.indodax.com"
+public_requests_per_minute = 150
+private_requests_per_minute = 300
+timeout_ms = 15000
+max_retries = 3
+recv_window_ms = 5000
+
+[websocket]
+market_enabled = true
+private_enabled = true
+market_urls = [
+    "wss://ws3.indodax.com/ws/",
+    "wss://indodax.com/ws/",
+]
+private_url = "wss://pws.indodax.com/ws/?cf_ws_frame_ping_pong=true"
+token_url = "https://indodax.com/api/private_ws/v1/generate_token"
+ping_interval_ms = 20000
+reconnect_min_ms = 1000
+reconnect_max_ms = 30000
+
+[strategy]
+entry_mode = "OB_MID"
+bias_timeframe = "4h"
+entry_timeframe = "15m"
+risk_reward = "2"
+stop_buffer_atr = "0.25"
+max_order_block_age_bars = 96
+limit_order_ttl_bars = 8
+require_discount_zone = false
+exit_on_bearish_choch = true
+exit_on_order_block_mitigation = true
+cooldown_bars_after_exit = 4
+
+[strategy.partial_tp]
+enabled = false
+r_multiple = "1"
+fraction = "0.5"
+activate_at_r = "1"
+distance_atr = "1"
+
+[strategy.trailing]
+enabled = false
+r_multiple = "1"
+fraction = "0.5"
+activate_at_r = "1"
+distance_atr = "1.5"
+
+[risk]
+risk_percent = "1"
+warn_risk_percent = "2"
+max_total_open_risk_percent = "6"
+block_above_max_total_risk = false
+fallback_fee_taker_percent = "0.3"
+fallback_fee_maker_percent = "0.1"
+
+[risk.per_coin]
+
+[execution]
+initial_equity_idr = "10000000"
+tick_interval_ms = 2000
+snapshot_interval_ms = 60000
+max_open_positions = 0
+entry_order_ttl_bars = 8
+exit_use_market_orders = true
+paper_slippage_percent = "0.05"
+reconcile_on_start = true
+candle_lookback_entry = 600
+candle_lookback_bias = 400
+
+[scanner]
+enabled = true
+max_pairs = 20
+min_volume_idr_24h = "500000000"
+summary_refresh_ms = 15000
+summary_fallback_ms = 60000
+watch_open_positions = true
+exclude_pairs = []
+exclude_stablecoins = true
+
+[market_cache]
+enabled = true
+path = "data/market_cache.db"
+
+[backtest]
+symbols = [
+    "btcidr",
+    "ethidr",
+]
+initial_equity_idr = "10000000"
+from = "2024-01-01"
+to = "2024-03-31"
+export_dir = "exports"
+
+[dashboard]
+refresh_ms = 250
+risk_step = "0.25"
