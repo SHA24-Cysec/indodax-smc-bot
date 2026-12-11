@@ -1,5 +1,5 @@
 use indodax_smc::Candle;
-use indodax_strategy::{PartialTakeProfit, TrailingConfig};
+use indodax_strategy::{EntryUpdate, PartialTakeProfit, StrategyConfig, TrailingConfig};
 use rust_decimal::Decimal;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +121,34 @@ pub fn evaluate(candle: &Candle, position: &MonitoredPosition, config: &MonitorC
 
 pub fn pnl_idr(position: &MonitoredPosition, exit_price: Decimal, quantity: Decimal, fees_idr: Decimal) -> Decimal {
     (exit_price - position.entry_price) * quantity - fees_idr
+}
+
+pub fn signal_exit_reason(
+    update: &EntryUpdate,
+    position_block_key: Option<&str>,
+    strategy: &StrategyConfig,
+) -> Option<(&'static str, Decimal)> {
+    if strategy.exit_on_bearish_choch
+        && update.exits.iter().any(|signal| matches!(signal, indodax_strategy::ExitSignal::BearishChoch { .. }))
+    {
+        return Some(("CHoCH_BEARISH", update.events.close));
+    }
+    if strategy.exit_on_order_block_mitigation {
+        if let Some(own) = position_block_key {
+            let owned_mitigation = update
+                .events
+                .mitigated_internal_order_blocks
+                .iter()
+                .any(|value| value.order_block.key() == own)
+                || update.exits.iter().any(|signal| {
+                    matches!(signal, indodax_strategy::ExitSignal::OrderBlockMitigated { key, .. } if key == own)
+                });
+            if owned_mitigation {
+                return Some(("ORDER_BLOCK_MITIGATED", update.events.close));
+            }
+        }
+    }
+    None
 }
 
 pub fn r_multiple(position: &MonitoredPosition, exit_price: Decimal) -> Decimal {
@@ -253,5 +281,106 @@ mod tests {
         let position = position();
         assert_eq!(r_multiple(&position, Decimal::from(110)), Decimal::from(2));
         assert_eq!(pnl_idr(&position, Decimal::from(110), Decimal::from(10), Decimal::from(5)), Decimal::from(95));
+    }
+
+    fn order_block(bar_time: i64, bar_index: usize) -> indodax_smc::OrderBlock {
+        indodax_smc::OrderBlock {
+            raw_high: Decimal::from(110),
+            raw_low: Decimal::from(100),
+            top: Decimal::from(108),
+            bottom: Decimal::from(103),
+            bar_time,
+            bar_index,
+            bias: indodax_smc::Bias::Bullish,
+            internal: true,
+            confirmed_time: bar_time,
+        }
+    }
+
+    fn update_with(
+        mitigated: Vec<indodax_smc::MitigatedOrderBlock>,
+        exits: Vec<indodax_strategy::ExitSignal>,
+    ) -> EntryUpdate {
+        EntryUpdate {
+            events: indodax_smc::BarEvents {
+                close: Decimal::from(103),
+                mitigated_internal_order_blocks: mitigated,
+                ..indodax_smc::BarEvents::default()
+            },
+            exits,
+            ..EntryUpdate::default()
+        }
+    }
+
+    #[test]
+    fn exit_signal_matches_only_position_order_block_key() {
+        let block = order_block(1_700_000_000, 14);
+        let key = block.key();
+        let mitigated = indodax_smc::MitigatedOrderBlock {
+            order_block: block,
+            price: Decimal::from(102),
+            time: 1_700_000_900,
+            by_close: false,
+        };
+        let update = update_with(vec![mitigated], Vec::new());
+        let strategy = StrategyConfig::default();
+        assert_eq!(
+            signal_exit_reason(&update, Some(key.as_str()), &strategy),
+            Some(("ORDER_BLOCK_MITIGATED", Decimal::from(103)))
+        );
+        assert_eq!(signal_exit_reason(&update, Some("Bullish-1-1"), &strategy), None);
+        assert_eq!(signal_exit_reason(&update, None, &strategy), None);
+    }
+
+    #[test]
+    fn exit_signal_covers_exit_list_key_and_choch() {
+        let block = order_block(1_700_000_000, 14);
+        let key = block.key();
+        let update = update_with(
+            Vec::new(),
+            vec![indodax_strategy::ExitSignal::OrderBlockMitigated {
+                time: 1_700_000_900,
+                price: Decimal::from(102),
+                key: key.clone(),
+            }],
+        );
+        let strategy = StrategyConfig::default();
+        assert_eq!(
+            signal_exit_reason(&update, Some(key.as_str()), &strategy),
+            Some(("ORDER_BLOCK_MITIGATED", Decimal::from(103)))
+        );
+
+        let update = update_with(
+            Vec::new(),
+            vec![indodax_strategy::ExitSignal::BearishChoch { time: 1_700_000_900, level: Decimal::from(98) }],
+        );
+        assert_eq!(signal_exit_reason(&update, None, &strategy), Some(("CHoCH_BEARISH", Decimal::from(103))));
+    }
+
+    #[test]
+    fn exit_signal_respects_strategy_flags() {
+        let block = order_block(1_700_000_000, 14);
+        let key = block.key();
+        let update = update_with(
+            vec![indodax_smc::MitigatedOrderBlock {
+                order_block: block,
+                price: Decimal::from(102),
+                time: 1_700_000_900,
+                by_close: false,
+            }],
+            Vec::new(),
+        );
+        let strategy = StrategyConfig {
+            exit_on_order_block_mitigation: false,
+            ..StrategyConfig::default()
+        };
+        assert_eq!(signal_exit_reason(&update, Some(key.as_str()), &strategy), None);
+
+        let update = update_with(
+            Vec::new(),
+            vec![indodax_strategy::ExitSignal::BearishChoch { time: 1_700_000_900, level: Decimal::from(98) }],
+        );
+        let strategy = StrategyConfig { exit_on_bearish_choch: false, ..StrategyConfig::default() };
+        assert_eq!(signal_exit_reason(&update, None, &strategy), None);
     }
 }

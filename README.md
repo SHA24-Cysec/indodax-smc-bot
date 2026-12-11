@@ -12,7 +12,7 @@ Bot trading spot Indodax yang ditulis sepenuhnya dalam Rust. Sinyal berasal dari
 | --- | --- |
 | Klien bursa | REST publik dan privat dengan tanda tangan HMAC, sinkronisasi waktu server, pembatas laju, pengukur bandwidth, WebSocket pasar dan WebSocket privat, `newClientOrderId` idempoten |
 | Sinyal | Port Smart Money Concepts (swing 50, internal 5, EQH/EQL 3, ATR 200, order block dengan filter volatilitas, mitigasi close atau high/low, zona premium dan discount) |
-| Strategi | Bias swing 4 jam yang sudah tutup, entry 15 menit setelah BOS atau CHoCH bullish, entry di zona order block (top, mid, bottom), filter zona discount opsional, stop loss di bawah low order block dikurangi buffer ATR, take profit kelipatan RR, partial take profit dan trailing opsional, keluar saat CHoCH bearish atau order block termitigasi |
+| Strategi | Satu timeframe (bawaan 15 menit, bisa 30m/1h/4h/1d), tren swing wajib bullish (swing 50), pemicu entry BOS atau CHoCH bullish internal (internal 5) dengan order block bullish pada candle yang sama, entry di zona order block (top, mid, bottom), filter zona discount opsional, stop loss di bawah low order block dikurangi buffer ATR, take profit kelipatan RR, partial take profit dan trailing opsional, keluar saat CHoCH bearish swing atau order block posisi termitigasi |
 | Risiko | Persentase risiko global dan per koin yang bisa diubah dari dashboard, ukuran posisi memperhitungkan fee maker dan taker dari `/api/pairs`, pembulatan ke `quantity_increment`, validasi `trade_min_base_currency` dan `trade_min_traded_currency`, dibatasi saldo IDR bebas, peringatan merah tanpa memblokir, kill switch |
 | Penyimpanan | SQLite terpisah per mode, 15 tabel, penanda mode pada tabel meta, cache data pasar opsional |
 | Mode | Paper dengan simulasi pengisian dari harga nyata, live dengan rekonsiliasi order dan saldo, backtest dengan data history_v2 |
@@ -39,11 +39,11 @@ Aliran data satu siklus:
 
 1. WebSocket `market:summary-24h` memperbarui harga dan volume seluruh pair. Jika WebSocket putus, REST `/api/summaries` dipakai sebagai cadangan setiap 60 detik.
 2. Pemindai memberi peringkat pair IDR berdasarkan volume 24 jam, membatasi jumlah pair aktif, membuang pair stablecoin (USDT, USDC, DAI, dan sejenisnya) secara bawaan, dan selalu menyertakan pair yang sedang diposisikan.
-3. Setiap pair aktif mengambil candle 4 jam dan 15 menit secara bertahap. Hanya candle yang sudah tutup yang diproses, dan data disimpan pada `data/market_cache.db` sehingga permintaan berikutnya hanya mengambil candle baru.
-4. Strategi memperbarui bias 4 jam, mendeteksi BOS atau CHoCH, membentuk setup order block, lalu menunggu harga menyentuh level entry.
+3. Setiap pair aktif mengambil candle pada satu timeframe aktif (`timeframe`, bawaan 15 menit) secara bertahap. Hanya candle yang sudah tutup yang diproses, dan data disimpan pada `data/market_cache.db` sehingga permintaan berikutnya hanya mengambil candle baru.
+4. Strategi memperbarui struktur swing dan internal dari candle yang sama, membentuk setup order block internal saat swing bullish, lalu menunggu harga menyentuh level entry.
 5. Ukuran posisi dihitung dari ekuitas, persentase risiko, jarak entry ke stop loss, dan fee bursa.
 6. Mode paper mensimulasikan pengisian order beli bertipe limit ketika harga menyentuh level, sedangkan mode live mengirim order sungguhan ke bursa.
-7. Posisi dipantau setiap candle 15 menit yang tutup: stop loss, take profit, partial take profit, trailing, CHoCH bearish, dan mitigasi order block.
+7. Posisi dipantau setiap candle timeframe aktif yang tutup: stop loss, take profit, partial take profit, trailing, CHoCH bearish swing, dan mitigasi order block posisi.
 8. Seluruh kejadian ditulis ke basis data mode aktif, lalu dashboard membaca satu struktur keadaan bersama.
 
 ---
@@ -95,17 +95,28 @@ Berkas contoh lengkap sudah disertakan pada paket ini. Bagian penting:
 | akar | `mode`, `data_dir` | mode awal dan direktori data |
 | `[api]` | `public_base_url`, `private_base_url`, `public_requests_per_minute` | alamat bursa dan batas permintaan |
 | `[websocket]` | `market_enabled`, `private_enabled`, `market_urls`, `private_url` | aliran data langsung |
-| `[strategy]` | `entry_mode`, `bias_timeframe`, `entry_timeframe`, `risk_reward`, `stop_buffer_atr`, `max_order_block_age_bars`, `require_discount_zone`, `exit_on_bearish_choch`, `exit_on_order_block_mitigation`, `cooldown_bars_after_exit` | aturan sinyal |
+| `[strategy]` | `entry_mode`, `timeframe`, `risk_reward`, `stop_buffer_atr`, `max_order_block_age_bars`, `limit_order_ttl_bars`, `require_discount_zone`, `require_bullish_swing`, `exit_on_bearish_choch`, `exit_on_order_block_mitigation`, `cooldown_bars_after_exit` | aturan sinyal |
 | `[strategy.partial_tp]` | `enabled`, `r_multiple`, `fraction` | penjualan sebagian pada kelipatan R |
 | `[strategy.trailing]` | `enabled`, `activate_at_r`, `distance_atr` | trailing stop berbasis ATR |
 | `[risk]` | `risk_percent`, `per_coin`, `warn_risk_percent`, `max_total_open_risk_percent`, `block_above_max_total_risk`, `fallback_fee_*` | manajemen risiko |
-| `[execution]` | `initial_equity_idr`, `tick_interval_ms`, `snapshot_interval_ms`, `max_open_positions`, `entry_order_ttl_bars`, `paper_slippage_percent` | perilaku eksekusi |
+| `[execution]` | `initial_equity_idr`, `tick_interval_ms`, `snapshot_interval_ms`, `max_open_positions`, `entry_order_ttl_bars`, `paper_slippage_percent`, `candle_lookback` | perilaku eksekusi |
 | `[scanner]` | `enabled`, `max_pairs`, `min_volume_idr_24h`, `summary_refresh_ms`, `exclude_pairs`, `exclude_stablecoins` | pemindai multi koin |
 | `[market_cache]` | `enabled`, `path` | cache data pasar |
 | `[backtest]` | `symbols`, `initial_equity_idr`, `from`, `to`, `export_dir` | pengaturan backtest |
 | `[dashboard]` | `refresh_ms`, `risk_step` | tampilan |
 
 Nilai uang dan kuantitas ditulis sebagai teks desimal, misalnya `"1"`, `"0.25"`, `"10000000"`, supaya tidak terkena galat pembulatan bilangan pecahan biner.
+
+`timeframe` menerima persis `15m`, `30m`, `1h`, `4h`, atau `1d` (huruf besar-kecil bebas). Nilai lain ditolak dengan pesan jelas. `candle_lookback` harus lebih besar dari kebutuhan pemanasan engine (`swing_length + atr_length`).
+
+Konfigurasi lama tidak lagi didukung. Jika `config.toml` masih memuat `bias_timeframe`, `entry_timeframe`, `candle_lookback_entry`, `candle_lookback_bias`, `smc_bias`, `smc_entry`, atau `require_bullish_bias`, bot berhenti dengan pesan migrasi:
+
+| Kunci lama | Kunci baru |
+| --- | --- |
+| `bias_timeframe`, `entry_timeframe` | `timeframe` |
+| `candle_lookback_entry`, `candle_lookback_bias` | `candle_lookback` |
+| `smc_bias`, `smc_entry` | `smc` |
+| `require_bullish_bias` | `require_bullish_swing` |
 
 Variabel lingkungan pada berkas `.env` di direktori kerja:
 
@@ -168,9 +179,9 @@ Tanpa `--confirm-live` dan tanpa `INDODAX_LIVE_ACK=YA`, bot menolak berjalan. Mo
 Perilaku:
 
 - Data diunduh dari `/tradingview/history_v2` dan disimpan pada cache `data/market_cache.db`, sehingga pengujian berikutnya tidak mengunduh ulang.
-- Bot mengunduh `candle_lookback_entry` candle pemanasan sebelum tanggal mulai, sehingga indikator sudah siap saat rentang uji dimulai. Candle pemanasan tidak menghasilkan transaksi, dan tidak ada transaksi bertanggal sebelum `from`.
+- Bot mengunduh `candle_lookback` candle pemanasan sebelum tanggal mulai, sehingga indikator sudah siap saat rentang uji dimulai. Candle pemanasan tidak menghasilkan transaksi, dan tidak ada transaksi bertanggal sebelum `from`.
 - `/tradingview/history_v2` mengembalikan paling banyak sekitar 865 candle untuk resolusi 15 menit. Bot mengunduh per potongan 800 candle dan melanjutkan dari candle terjauh yang diterima, sehingga tidak ada celah data.
-- Candle 15 menit diproses berurutan dan disinkronkan dengan bias 4 jam yang sudah tutup sebelum candle tersebut dibuka.
+- Candle timeframe aktif diproses berurutan; keputusan setiap candle hanya memakai candle yang sudah tutup sebelumnya.
 - Jika satu candle menyentuh stop loss dan take profit sekaligus, stop loss diutamakan.
 - Hasil disimpan pada `data/backtest.db` pada tabel `backtest_runs`, `backtest_trades`, dan potret konfigurasi.
 - Ekspor CSV ditulis ke `exports/backtest-<id>.csv`.
@@ -183,7 +194,7 @@ Delapan panel:
 1. **Header** menampilkan mode, jam, lama berjalan, status WebSocket, latensi, bandwidth, kuota permintaan, risiko global dan risiko terbuka.
 2. **Keuangan**: ekuitas, saldo bebas, dana terkunci, nilai posisi, laba belum terealisasi, laba hari ini, minggu ini, bulan ini, total, fee, risiko terbuka.
 3. **Posisi**: pair, kuantitas, harga masuk, harga terakhir, stop loss, take profit, laba, nilai R.
-4. **Pemindai**: peringkat pair, harga, volume 24 jam, bias 4 jam, struktur terakhir, jarak ke order block, status strategi.
+4. **Pemindai**: peringkat pair, harga, volume 24 jam, bias swing pada timeframe aktif, struktur terakhir, jarak ke order block, status strategi.
 5. **Order dan transaksi**: order aktif dan pengisian terakhir beserta fee.
 6. **Statistik performa**: jumlah transaksi, menang dan kalah, rasio menang, profit factor, ekspektasi, rata-rata R, laba kotor, rugi kotor, drawdown, Sharpe, total fee.
 7. **Ekuitas dan drawdown**: grafik percikan ekuitas dan drawdown, ditambah ringkasan bulan terakhir.
@@ -215,23 +226,19 @@ Tombol:
 | `logs/bot-<mode>.log` | catatan kejadian mode aktif |
 | `exports/*.csv` | ekspor transaksi backtest |
 
-Skrip bantu `cek-paper.sh` mencetak ringkasan isi basis data (jumlah order block, sinyal, order, posisi, ekuitas terakhir, dan sepuluh catatan jurnal terakhir) tanpa perlu memasang `sqlite3`:
-
-```bash
-./cek-paper.sh                    # membaca data/paper.db
-./cek-paper.sh data/live.db       # atau berkas basis data lain
-```
-
 Tabel pada basis data mode: `positions`, `orders`, `fills`, `equity_snapshots`, `signals`, `order_blocks`, `journal`, `fees`, `daily_pnl`, `bot_state`, `meta`, `schema_version`, `backtest_runs`, `backtest_trades`, dan `cache_meta` pada basis data cache. Tabel `meta` menyimpan pemilik mode. Berkas basis data mode paper menolak dibuka pada mode live dan sebaliknya.
 
 ## 12. Aturan strategi
 
-1. Bias diambil dari candle 4 jam terakhir yang sudah tutup. Bias bullish wajib untuk membuka posisi.
-2. Pada 15 menit, bot menunggu BOS atau CHoCH bullish. Saat itu terjadi dan ada order block bullish yang baru terbentuk, sebuah setup dicatat.
-3. Harga entry mengikuti `entry_mode`: `OB_TOP` di batas atas, `OB_MID` di tengah, `OB_BOTTOM` di batas bawah order block. Filter zona discount opsional menolak entry di zona premium.
+Seluruh keputusan diambil pada SATU timeframe aktif (`timeframe`, bawaan `15m`, didukung `15m`, `30m`, `1h`, `4h`, `1d`).
+
+1. Tren: struktur swing (panjang 50) harus bullish pada candle tertutup terbaru. Tren netral atau bearish berarti tanpa entry sama sekali.
+2. Pemicu: BOS atau CHoCH bullish dari struktur internal (panjang 5) yang disertai order block bullish baru pada candle yang sama. Entry terjadi paling cepat pada candle berikutnya setelah setup.
+3. Harga entry mengikuti `entry_mode`: `OB_TOP` di batas atas, `OB_MID` di tengah, `OB_BOTTOM` di batas bawah order block internal. Filter zona discount opsional menolak entry di zona premium.
 4. Stop loss berada di bawah low order block dikurangi `stop_buffer_atr` kali ATR. Take profit dihitung dari kelipatan `risk_reward`.
-5. Order beli bertipe limit dipasang pada level entry dan berlaku selama `entry_order_ttl_bars` candle. Setup batal jika muncul CHoCH bearish, order block termitigasi, harga melewati stop, atau usia order block melewati `max_order_block_age_bars`.
-6. Posisi ditutup saat stop loss, take profit, partial take profit, trailing stop, CHoCH bearish 15 menit, atau order block termitigasi.
+5. Setup dibatalkan jika: break swing bearish, CHoCH internal bearish, order block acuan setup termitigasi, usia order block melewati `max_order_block_age_bars`, atau harga close menyentuh atau melewati stop.
+6. Posisi ditutup saat stop loss, take profit, partial take profit, trailing stop, CHoCH bearish swing, atau order block internal milik posisi sendiri termitigasi. Mitigasi order block milik setup lain tidak menutup posisi.
+7. Durasi `max_order_block_age_bars`, `entry_order_ttl_bars`, dan `cooldown_bars_after_exit` dihitung per candle, jadi durasi waktunya berubah mengikuti timeframe aktif. Misalnya `max_order_block_age_bars = 96` berarti 24 jam pada timeframe 15 menit, tetapi 16 hari pada timeframe 4 jam.
 
 Seluruh evaluasi memakai candle yang sudah tutup, sehingga tidak ada informasi masa depan yang bocor.
 
@@ -271,7 +278,7 @@ Order ditolak jika nilai di bawah `trade_min_base_currency`, kuantitas di bawah 
 cargo test --workspace
 ```
 
-Jumlah tes: 185 tes unit dan integrasi pada delapan crate, mencakup vektor tanda tangan resmi, paritas port SMC dengan dataset candle tetap, ukuran posisi, aturan strategi, penyimpanan SQLite, pemantauan posisi, statistik, serta pemformatan dashboard.
+Jumlah tes: 208 tes unit dan integrasi pada delapan crate, mencakup vektor tanda tangan resmi, paritas port SMC dengan dataset candle tetap, ukuran posisi, aturan strategi satu timeframe, perbandingan kunci order block posisi, penyimpanan SQLite, pemantauan posisi, statistik, serta pemformatan dashboard.
 
 ## 17. Lisensi dan atribusi
 
@@ -298,4 +305,4 @@ Kode ini dilisensikan di bawah **CC BY-NC-SA 4.0**. Modul `crates/smc` adalah po
 
 ---
 
-Dokumen pendukung: `DECISIONS.md` (keputusan teknis dan laporan perbedaan dokumentasi), `AUDIT.md` (hasil audit mandiri), `checkpoint.md` (status per fase).
+Dokumen pendukung: `studi-backtest-*.txt` dan `exports/*.csv` (hasil studi backtest), `checkpoint.md` pada direktori kerja (status pekerjaan).

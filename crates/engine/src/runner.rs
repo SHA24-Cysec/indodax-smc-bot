@@ -6,7 +6,7 @@ use indodax_api::{AccountInfo, MarketEvent, PrivateEvent};
 use indodax_risk::{Instrument, OpenRisk, PortfolioState, RiskConfig, RiskGuard, SizingInput};
 use indodax_smc::{Bias, Candle, Timeframe};
 use indodax_storage::{Database, EquitySnapshot, FeeRecord, Mode, NewFill, NewOrder, NewPosition, SignalRecord};
-use indodax_strategy::{EntryIntent, ExitSignal, SmcStrategy, StrategyStatus};
+use indodax_strategy::{EntryIntent, SmcStrategy, StrategyStatus};
 use rust_decimal::Decimal;
 use tokio::sync::{mpsc, RwLock};
 
@@ -32,8 +32,8 @@ pub struct PairContext {
     pub pair: String,
     pub symbol: String,
     pub strategy: SmcStrategy,
-    pub bias_cursor: Option<i64>,
-    pub entry_cursor: Option<i64>,
+    pub cursor: Option<i64>,
+    pub last_bias: Option<Bias>,
     pub rank: usize,
     pub volume_idr: Decimal,
     pub last_error: Option<String>,
@@ -313,8 +313,8 @@ impl TradingEngine {
                 pair: pair.to_string(),
                 symbol,
                 strategy,
-                bias_cursor: None,
-                entry_cursor: None,
+                cursor: None,
+                last_bias: None,
                 rank,
                 volume_idr: volume,
                 last_error: None,
@@ -398,52 +398,43 @@ impl TradingEngine {
     }
 
     async fn warm_pair(&mut self, pair: &str, now_seconds: i64) -> Result<(), EngineError> {
-        let bias_timeframe = self.config.strategy.bias_timeframe;
-        let entry_timeframe = self.config.strategy.entry_timeframe;
-        let bias_candles = self
-            .market
-            .ensure_candles(pair, bias_timeframe, self.config.execution.candle_lookback_bias, now_seconds)
-            .await?;
-        let entry_candles = self
-            .market
-            .ensure_candles(pair, entry_timeframe, self.config.execution.candle_lookback_entry, now_seconds)
-            .await?;
+        let timeframe = self.config.strategy.timeframe;
+        let candles =
+            self.market.ensure_candles(pair, timeframe, self.config.execution.candle_lookback, now_seconds).await?;
         let mut blocks = Vec::new();
-        let mut bias_count = 0;
-        let mut entry_count = 0;
+        let mut mitigations = Vec::new();
+        let mut count = 0;
         {
             let Some(context) = self.contexts.get_mut(pair) else {
                 return Ok(());
             };
-            for candle in &bias_candles {
-                context.strategy.on_bias_candle(*candle).map_err(EngineError::Strategy)?;
-                context.bias_cursor = Some(candle.open_time);
-                bias_count += 1;
-            }
-            for candle in &entry_candles {
+            for candle in &candles {
                 if let Ok(update) = context.strategy.on_entry_candle(*candle) {
                     for block in &update.events.new_swing_order_blocks {
                         blocks.push(block.clone());
                     }
+                    for block in &update.events.new_internal_order_blocks {
+                        blocks.push(block.clone());
+                    }
+                    for mitigated in &update.events.mitigated_swing_order_blocks {
+                        mitigations.push((mitigated.order_block.clone(), mitigated.time));
+                    }
+                    for mitigated in &update.events.mitigated_internal_order_blocks {
+                        mitigations.push((mitigated.order_block.clone(), mitigated.time));
+                    }
+                    context.last_bias = Some(update.bias);
                 }
-                context.entry_cursor = Some(candle.open_time);
-                entry_count += 1;
+                context.cursor = Some(candle.open_time);
+                count += 1;
             }
         }
         for block in blocks {
             self.database.upsert_order_block(pair, &block)?;
         }
-        self.journal(
-            "INFO",
-            "PEMANASAN",
-            Some(pair),
-            &format!(
-                "{bias_count} candle {} dan {entry_count} candle {} diproses",
-                bias_timeframe.label(),
-                entry_timeframe.label()
-            ),
-            None,
-        );
+        for (block, time) in mitigations {
+            self.database.mitigate_order_block(pair, &block, time)?;
+        }
+        self.journal("INFO", "PEMANASAN", Some(pair), &format!("{count} candle {} diproses", timeframe.label()), None);
         Ok(())
     }
 
@@ -966,7 +957,7 @@ impl TradingEngine {
         self.database.add_daily_pnl(&stats::day_key(fill.at), pnl, fill.fee_idr, 1)?;
         if let Some(context) = self.contexts.get_mut(&fill.pair) {
             context.strategy.clear_setup();
-            let index = context.strategy.entry_engine().bar_count();
+            let index = context.strategy.bar_count();
             context.strategy.register_exit(index);
         }
         self.journal(
@@ -989,7 +980,7 @@ impl TradingEngine {
 
     async fn expire_pending_entries(&mut self) -> Result<(), EngineError> {
         let ttl_ms =
-            self.config.execution.entry_order_ttl_bars as i64 * self.config.strategy.entry_timeframe.seconds() * 1000;
+            self.config.execution.entry_order_ttl_bars as i64 * self.config.strategy.timeframe.seconds() * 1000;
         let now = now_ms();
         let expired: Vec<(String, String)> = self
             .pending_entries
@@ -1012,48 +1003,12 @@ impl TradingEngine {
 
     async fn process_pair(&mut self, pair: &str) -> Result<(), EngineError> {
         let now_seconds = now_ms() / 1000;
-        let bias_timeframe = self.config.strategy.bias_timeframe;
-        let entry_timeframe = self.config.strategy.entry_timeframe;
-
-        let bias_candles = self
-            .market
-            .ensure_candles(pair, bias_timeframe, self.config.execution.candle_lookback_bias, now_seconds)
-            .await?;
-        let bias_cursor = self.contexts.get(pair).and_then(|context| context.bias_cursor);
-        for candle in bias_candles {
-            if bias_cursor.map(|cursor| candle.open_time > cursor).unwrap_or(true) {
-                let update = match self.contexts.get_mut(pair) {
-                    Some(context) => match context.strategy.on_bias_candle(candle) {
-                        Ok(value) => value,
-                        Err(error) => return Err(EngineError::Strategy(error)),
-                    },
-                    None => return Ok(()),
-                };
-                if let Some(context) = self.contexts.get_mut(pair) {
-                    context.bias_cursor = Some(candle.open_time);
-                }
-                self.database.insert_signal(&SignalRecord {
-                    id: 0,
-                    pair: pair.to_string(),
-                    timeframe: bias_timeframe.label().to_string(),
-                    kind: "BIAS".to_string(),
-                    direction: update.bias.label().to_string(),
-                    level: candle.close,
-                    price: candle.close,
-                    at: candle.open_time * 1000,
-                    order_block_key: None,
-                    payload: None,
-                })?;
-            }
-        }
-
-        let entry_candles = self
-            .market
-            .ensure_candles(pair, entry_timeframe, self.config.execution.candle_lookback_entry, now_seconds)
-            .await?;
-        let entry_cursor = self.contexts.get(pair).and_then(|context| context.entry_cursor);
-        for candle in entry_candles {
-            if entry_cursor.map(|cursor| candle.open_time > cursor).unwrap_or(true) {
+        let timeframe = self.config.strategy.timeframe;
+        let candles =
+            self.market.ensure_candles(pair, timeframe, self.config.execution.candle_lookback, now_seconds).await?;
+        let cursor = self.contexts.get(pair).and_then(|context| context.cursor);
+        for candle in candles {
+            if cursor.map(|value| candle.open_time > value).unwrap_or(true) {
                 self.on_entry_candle(pair, candle).await?;
             }
         }
@@ -1064,7 +1019,7 @@ impl TradingEngine {
         let update = match self.contexts.get_mut(pair) {
             Some(context) => {
                 let result = context.strategy.on_entry_candle(candle);
-                context.entry_cursor = Some(candle.open_time);
+                context.cursor = Some(candle.open_time);
                 match result {
                     Ok(value) => value,
                     Err(error) => return Err(EngineError::Strategy(error)),
@@ -1073,11 +1028,37 @@ impl TradingEngine {
             None => return Ok(()),
         };
 
-        for structure in &update.events.swing_structures {
+        let bias_changed = self
+            .contexts
+            .get_mut(pair)
+            .map(|context| {
+                let changed = context.last_bias != Some(update.bias);
+                if changed {
+                    context.last_bias = Some(update.bias);
+                }
+                changed
+            })
+            .unwrap_or(false);
+        if bias_changed {
             self.database.insert_signal(&SignalRecord {
                 id: 0,
                 pair: pair.to_string(),
-                timeframe: self.config.strategy.entry_timeframe.label().to_string(),
+                timeframe: self.config.strategy.timeframe.label().to_string(),
+                kind: "BIAS".to_string(),
+                direction: update.bias.label().to_string(),
+                level: update.events.close,
+                price: update.events.close,
+                at: candle.open_time * 1000,
+                order_block_key: None,
+                payload: None,
+            })?;
+        }
+
+        for structure in update.events.swing_structures.iter().chain(update.events.internal_structures.iter()) {
+            self.database.insert_signal(&SignalRecord {
+                id: 0,
+                pair: pair.to_string(),
+                timeframe: self.config.strategy.timeframe.label().to_string(),
                 kind: structure.kind.label().to_string(),
                 direction: structure.direction.label().to_string(),
                 level: structure.level,
@@ -1108,24 +1089,22 @@ impl TradingEngine {
         for mitigated in &update.events.mitigated_swing_order_blocks {
             self.database.mitigate_order_block(pair, &mitigated.order_block, mitigated.time)?;
         }
+        for mitigated in &update.events.mitigated_internal_order_blocks {
+            self.database.mitigate_order_block(pair, &mitigated.order_block, mitigated.time)?;
+        }
 
         if self.positions.contains_key(pair) {
-            let exit_signal = update.exits.first().cloned();
-            if let Some(signal) = exit_signal {
-                let allowed = match &signal {
-                    ExitSignal::BearishChoch { .. } => self.config.strategy.exit_on_bearish_choch,
-                    ExitSignal::OrderBlockMitigated { .. } => self.config.strategy.exit_on_order_block_mitigation,
-                };
-                if allowed {
-                    let reason = match &signal {
-                        ExitSignal::BearishChoch { .. } => "CHoCH_BEARISH",
-                        ExitSignal::OrderBlockMitigated { .. } => "ORDER_BLOCK_MITIGATED",
-                    };
-                    self.request_exit(pair, reason, update.events.close).await?;
-                    return Ok(());
-                }
+            let closed_by_monitor = self.monitor_position(pair, candle, update.events.atr).await?;
+            if closed_by_monitor {
+                return Ok(());
             }
-            self.monitor_position(pair, candle, update.events.atr).await?;
+            let position_block_key = self.positions.get(pair).and_then(|position| position.order_block_key.clone());
+            if let Some((reason, price)) =
+                monitor::signal_exit_reason(&update, position_block_key.as_deref(), &self.config.strategy)
+            {
+                self.request_exit(pair, reason, price).await?;
+                return Ok(());
+            }
             return Ok(());
         }
 
@@ -1137,9 +1116,14 @@ impl TradingEngine {
         Ok(())
     }
 
-    async fn monitor_position(&mut self, pair: &str, candle: Candle, atr: Option<Decimal>) -> Result<(), EngineError> {
+    async fn monitor_position(
+        &mut self,
+        pair: &str,
+        candle: Candle,
+        atr: Option<Decimal>,
+    ) -> Result<bool, EngineError> {
         let Some(position) = self.positions.get(pair) else {
-            return Ok(());
+            return Ok(false);
         };
         let config = MonitorConfig {
             partial: self.config.strategy.partial_take_profit,
@@ -1164,14 +1148,15 @@ impl TradingEngine {
         match outcome.exit {
             Some(ExitAction::PartialTakeProfit { price, quantity, .. }) => {
                 self.request_partial_exit(pair, "PARTIAL_TAKE_PROFIT", price, quantity).await?;
+                Ok(true)
             }
             Some(action) => {
                 let reason = action.reason();
                 self.request_exit(pair, reason, action.price()).await?;
+                Ok(true)
             }
-            None => {}
+            None => Ok(false),
         }
-        Ok(())
     }
 
     async fn open_entry(&mut self, pair: &str, intent: EntryIntent, atr: Option<Decimal>) -> Result<(), EngineError> {
@@ -1583,7 +1568,7 @@ impl TradingEngine {
                     last_price: snapshot.last_price.or_else(|| prices.get(&context.pair).copied()).unwrap_or_default(),
                     bias: snapshot.bias,
                     bias_ready: snapshot.bias_ready,
-                    entry_bias: snapshot.entry_bias,
+                    internal_bias: snapshot.internal_bias,
                     structure: snapshot
                         .last_structure
                         .as_ref()
@@ -1650,8 +1635,7 @@ impl TradingEngine {
         map.insert("risk_percent".to_string(), self.risk.risk_percent.to_string());
         map.insert("risk_reward".to_string(), self.config.strategy.risk_reward.to_string());
         map.insert("stop_buffer_atr".to_string(), self.config.strategy.stop_buffer_atr.to_string());
-        map.insert("bias_timeframe".to_string(), self.config.strategy.bias_timeframe.label().to_string());
-        map.insert("entry_timeframe".to_string(), self.config.strategy.entry_timeframe.label().to_string());
+        map.insert("timeframe".to_string(), self.config.strategy.timeframe.label().to_string());
         map.insert("max_pairs".to_string(), self.config.scanner.max_pairs.to_string());
         map.insert("minimum_volume_idr".to_string(), self.config.scanner.min_volume_idr_24h.to_string());
         map.insert("api_key".to_string(), self.api_key_hint.clone());
@@ -1667,8 +1651,8 @@ impl TradingEngine {
         bias.label()
     }
 
-    pub fn timeframe_labels(&self) -> (Timeframe, Timeframe) {
-        (self.config.strategy.bias_timeframe, self.config.strategy.entry_timeframe)
+    pub fn timeframe(&self) -> Timeframe {
+        self.config.strategy.timeframe
     }
 
     pub fn mode(&self) -> Mode {
@@ -1699,7 +1683,13 @@ mod tests {
     }
 
     fn build_engine() -> TradingEngine {
-        let config = EngineConfig::default();
+        let mut config = EngineConfig::default();
+        config.strategy.smc = indodax_smc::SmcConfig {
+            swing_length: 3,
+            internal_length: 2,
+            atr_length: 3,
+            ..indodax_smc::SmcConfig::default()
+        };
         let limiter = Arc::new(indodax_api::RateLimiter::new());
         let meter = Arc::new(Meter::new());
         let public = Arc::new(
@@ -1734,6 +1724,113 @@ mod tests {
     #[test]
     fn now_ms_is_positive() {
         assert!(now_ms() > 1_600_000_000_000);
+    }
+
+    fn candle(open_time: i64, open: i64, high: i64, low: i64, close: i64) -> Candle {
+        Candle::new(
+            open_time,
+            Decimal::from(open),
+            Decimal::from(high),
+            Decimal::from(low),
+            Decimal::from(close),
+            Decimal::from(10),
+        )
+    }
+
+    fn scale(value: i64) -> i64 {
+        value * 10_000
+    }
+
+    fn other_block_series() -> Vec<Candle> {
+        let raw = [
+            (100, 101, 99, 100),
+            (100, 102, 100, 101),
+            (101, 103, 101, 102),
+            (102, 104, 102, 103),
+            (103, 105, 103, 104),
+            (104, 104, 101, 102),
+            (102, 102, 100, 101),
+            (101, 101, 99, 100),
+            (100, 107, 100, 106),
+            (106, 106, 102, 103),
+            (103, 104, 102, 103),
+            (103, 107, 103, 105),
+            (105, 109, 105, 108),
+            (108, 109, 103, 104),
+            (104, 109, 104, 105),
+            (105, 110, 104, 106),
+            (106, 107, 104, 105),
+            (105, 106, 103, 104),
+            (105, 112, 105, 111),
+            (104, 105, 102, 103),
+        ];
+        raw.iter()
+            .enumerate()
+            .map(|(index, values)| {
+                candle(
+                    1_700_000_000 + index as i64 * 900,
+                    scale(values.0),
+                    scale(values.1),
+                    scale(values.2),
+                    scale(values.3),
+                )
+            })
+            .collect()
+    }
+
+    fn setup_position(engine: &mut TradingEngine, order_block_key: &str) {
+        engine.pending_entries.insert(
+            "btcidr-entry-1".to_string(),
+            PendingEntry {
+                pair: "btcidr".to_string(),
+                client_order_id: "btcidr-entry-1".to_string(),
+                price: Decimal::from(1_035_000),
+                quantity: Decimal::from(2),
+                stop_price: Decimal::from(scale(90)),
+                take_profit: Decimal::from(scale(120)),
+                risk_idr: Decimal::from(270_000),
+                risk_percent: Decimal::ONE,
+                order_block_key: Some(order_block_key.to_string()),
+                created_at: 1,
+            },
+        );
+        let fills = {
+            let paper = engine.broker.paper_mut().expect("paper");
+            paper
+                .place_limit_buy("btcidr", Decimal::from(1_035_000), Decimal::from(2), "btcidr-entry-1", 1)
+                .expect("order");
+            paper.on_price("btcidr", Decimal::from(1_035_000), 2)
+        };
+        let fill = fills.into_iter().next().expect("pengisian");
+        engine.handle_fill(fill).expect("posisi");
+    }
+
+    #[tokio::test]
+    async fn position_exits_when_its_order_block_is_mitigated() {
+        let mut engine = build_engine();
+        engine.ensure_context("btcidr", 1, Decimal::from(1_000_000_000)).expect("konteks");
+        setup_position(&mut engine, "Bullish-1700007200-8");
+        for value in other_block_series().into_iter().take(19) {
+            engine.on_entry_candle("btcidr", value).await.expect("candle");
+        }
+        assert_eq!(engine.positions.len(), 1, "posisi harus tetap terbuka sampai bloknya sendiri termitigasi");
+        let cancel = candle(1_700_000_000 + 19 * 900, scale(104), scale(105), scale(99), scale(100));
+        engine.on_entry_candle("btcidr", cancel).await.expect("candle");
+        assert!(engine.positions.is_empty(), "posisi harus ditutup saat order block miliknya termitigasi");
+        assert_eq!(engine.completed.len(), 1);
+        assert_eq!(engine.completed[0].exit_reason, "ORDER_BLOCK_MITIGATED");
+    }
+
+    #[tokio::test]
+    async fn mitigation_of_other_block_keeps_position_open() {
+        let mut engine = build_engine();
+        engine.ensure_context("btcidr", 1, Decimal::from(1_000_000_000)).expect("konteks");
+        setup_position(&mut engine, "Bullish-1700007200-8");
+        for value in other_block_series() {
+            engine.on_entry_candle("btcidr", value).await.expect("candle");
+        }
+        assert_eq!(engine.positions.len(), 1, "mitigasi blok lain tidak boleh menutup posisi");
+        assert!(engine.completed.is_empty());
     }
 
     #[test]

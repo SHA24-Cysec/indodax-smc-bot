@@ -32,7 +32,7 @@ pub struct ScannerRow {
     pub last_price: Decimal,
     pub bias: Bias,
     pub bias_ready: bool,
-    pub entry_bias: Bias,
+    pub internal_bias: Bias,
     pub structure: String,
     pub nearest_order_block: Option<OrderBlock>,
     pub distance_percent: Option<Decimal>,

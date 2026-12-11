@@ -119,45 +119,23 @@ pub async fn run(
     if symbols.is_empty() {
         return Err(AppError::Config("simbol backtest kosong".to_string()));
     }
-    let warmup_seconds = config.execution.candle_lookback_entry as i64 * config.strategy.entry_timeframe.seconds();
+    let warmup_seconds = config.execution.candle_lookback as i64 * config.strategy.timeframe.seconds();
     let entry_from = options.from - warmup_seconds;
     for symbol in &symbols {
         println!("mengunduh data {symbol} dari {} sampai {}", options.from, options.to);
-        let count =
-            fetch_range(&public, &mut cache, symbol, config.strategy.entry_timeframe, entry_from, options.to).await?;
-        println!("  {} candle {} baru", count, config.strategy.entry_timeframe.label());
-        let bias = fetch_range(
-            &public,
-            &mut cache,
-            symbol,
-            config.strategy.bias_timeframe,
-            options.from - 200 * config.strategy.bias_timeframe.seconds(),
-            options.to,
-        )
-        .await?;
-        println!("  {} candle {} baru", bias, config.strategy.bias_timeframe.label());
+        let count = fetch_range(&public, &mut cache, symbol, config.strategy.timeframe, entry_from, options.to).await?;
+        println!("  {} candle {} baru", count, config.strategy.timeframe.label());
     }
     if options.fetch_only {
         return Ok(BacktestReport::default());
     }
 
-    let mut entry_candles: HashMap<String, Vec<Candle>> = HashMap::new();
-    let mut bias_candles: HashMap<String, Vec<Candle>> = HashMap::new();
+    let mut candles: HashMap<String, Vec<Candle>> = HashMap::new();
     for symbol in &symbols {
-        entry_candles
-            .insert(symbol.clone(), cache.range(symbol, config.strategy.entry_timeframe, entry_from, options.to)?);
-        bias_candles.insert(
-            symbol.clone(),
-            cache.range(
-                symbol,
-                config.strategy.bias_timeframe,
-                options.from - 200 * config.strategy.bias_timeframe.seconds(),
-                options.to,
-            )?,
-        );
+        candles.insert(symbol.clone(), cache.range(symbol, config.strategy.timeframe, entry_from, options.to)?);
     }
     for symbol in &symbols {
-        let count = entry_candles.get(symbol).map(Vec::len).unwrap_or(0);
+        let count = candles.get(symbol).map(Vec::len).unwrap_or(0);
         if count < 100 {
             return Err(AppError::Config(format!("data candle {symbol} tidak cukup: {count}")));
         }
@@ -170,8 +148,7 @@ pub async fn run(
     let request = BacktestRequest {
         pairs: symbols.clone(),
         instruments,
-        entry_candles,
-        bias_candles,
+        candles,
         config: config.clone(),
         initial_equity_idr: file_config
             .backtest

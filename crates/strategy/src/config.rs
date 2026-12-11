@@ -42,17 +42,15 @@ pub struct TrailingConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StrategyConfig {
-    pub bias_timeframe: Timeframe,
-    pub entry_timeframe: Timeframe,
-    pub smc_bias: SmcConfig,
-    pub smc_entry: SmcConfig,
+    pub timeframe: Timeframe,
+    pub smc: SmcConfig,
     pub entry_mode: EntryMode,
     pub stop_buffer_atr: Decimal,
     pub risk_reward: Decimal,
     pub partial_take_profit: Option<PartialTakeProfit>,
     pub trailing: Option<TrailingConfig>,
     pub require_discount_zone: bool,
-    pub require_bullish_bias: bool,
+    pub require_bullish_swing: bool,
     pub max_order_block_age_bars: usize,
     pub limit_order_ttl_bars: usize,
     pub exit_on_bearish_choch: bool,
@@ -63,17 +61,15 @@ pub struct StrategyConfig {
 impl Default for StrategyConfig {
     fn default() -> Self {
         StrategyConfig {
-            bias_timeframe: Timeframe::H4,
-            entry_timeframe: Timeframe::M15,
-            smc_bias: SmcConfig::default(),
-            smc_entry: SmcConfig::default(),
+            timeframe: Timeframe::M15,
+            smc: SmcConfig::default(),
             entry_mode: EntryMode::ObMid,
             stop_buffer_atr: Decimal::new(25, 2),
             risk_reward: Decimal::from(2),
             partial_take_profit: None,
             trailing: None,
             require_discount_zone: false,
-            require_bullish_bias: true,
+            require_bullish_swing: true,
             max_order_block_age_bars: 96,
             limit_order_ttl_bars: 8,
             exit_on_bearish_choch: true,
@@ -85,8 +81,7 @@ impl Default for StrategyConfig {
 
 impl StrategyConfig {
     pub fn validate(&self) -> Result<(), String> {
-        self.smc_bias.validate()?;
-        self.smc_entry.validate()?;
+        self.smc.validate()?;
         if self.risk_reward <= Decimal::ZERO {
             return Err("risk reward harus lebih besar dari nol".to_string());
         }
@@ -101,9 +96,6 @@ impl StrategyConfig {
                 return Err("kelipatan R partial take profit harus positif".to_string());
             }
         }
-        if self.bias_timeframe.seconds() <= self.entry_timeframe.seconds() {
-            return Err("timeframe bias harus lebih tinggi dari timeframe entry".to_string());
-        }
         Ok(())
     }
 }
@@ -116,11 +108,12 @@ mod tests {
     fn default_configuration_is_valid_and_conservative() {
         let config = StrategyConfig::default();
         assert!(config.validate().is_ok());
-        assert_eq!(config.bias_timeframe, Timeframe::H4);
-        assert_eq!(config.entry_timeframe, Timeframe::M15);
+        assert_eq!(config.timeframe, Timeframe::M15);
+        assert_eq!(config.smc.swing_length, 50);
+        assert_eq!(config.smc.internal_length, 5);
         assert_eq!(config.entry_mode, EntryMode::ObMid);
         assert_eq!(config.risk_reward, Decimal::from(2));
-        assert!(config.require_bullish_bias);
+        assert!(config.require_bullish_swing);
     }
 
     #[test]
@@ -141,8 +134,17 @@ mod tests {
     }
 
     #[test]
-    fn bias_timeframe_must_exceed_entry_timeframe() {
-        let config = StrategyConfig { bias_timeframe: Timeframe::M15, ..StrategyConfig::default() };
+    fn single_timeframe_configuration_is_valid() {
+        for timeframe in [Timeframe::M15, Timeframe::M30, Timeframe::H1, Timeframe::H4, Timeframe::D1] {
+            let config = StrategyConfig { timeframe, ..StrategyConfig::default() };
+            assert!(config.validate().is_ok());
+        }
+    }
+
+    #[test]
+    fn invalid_smc_configuration_is_rejected() {
+        let mut config = StrategyConfig::default();
+        config.smc.atr_length = 0;
         assert!(config.validate().is_err());
     }
 }

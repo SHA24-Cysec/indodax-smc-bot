@@ -1,5 +1,5 @@
 use indodax_smc::{
-    BarEvents, Bias, Candle, OrderBlock, PremiumDiscountZones, SmcEngine, SmcError, StructureEvent, ZoneKind,
+    BarEvents, Bias, Candle, OrderBlock, PremiumDiscountZones, SmcEngine, SmcError, StructureEvent, Timeframe, ZoneKind,
 };
 use rust_decimal::Decimal;
 use thiserror::Error;
@@ -12,14 +12,6 @@ pub enum StrategyError {
     InvalidConfig(String),
     #[error("kesalahan modul SMC: {0}")]
     Smc(#[from] SmcError),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct BiasUpdate {
-    pub bias: Bias,
-    pub ready: bool,
-    pub bar_open_time: i64,
-    pub bar_close_time: i64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -39,13 +31,13 @@ pub struct BullishSetup {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ExitSignal {
     BearishChoch { time: i64, level: Decimal },
-    OrderBlockMitigated { time: i64, price: Decimal },
+    OrderBlockMitigated { time: i64, price: Decimal, key: String },
 }
 
 impl ExitSignal {
-    pub fn label(&self) -> String {
+    pub fn label(&self, timeframe: Timeframe) -> String {
         match self {
-            ExitSignal::BearishChoch { .. } => "CHoCH bearish 15m".to_string(),
+            ExitSignal::BearishChoch { .. } => format!("CHoCH bearish {}", timeframe.label()),
             ExitSignal::OrderBlockMitigated { .. } => "Order block termitigasi".to_string(),
         }
     }
@@ -98,7 +90,6 @@ pub struct EntryUpdate {
 pub struct StrategySnapshot {
     pub bias: Bias,
     pub bias_ready: bool,
-    pub entry_bias: Bias,
     pub internal_bias: Bias,
     pub active_setup: Option<BullishSetup>,
     pub nearest_order_block: Option<OrderBlock>,
@@ -107,19 +98,14 @@ pub struct StrategySnapshot {
     pub zones: Option<PremiumDiscountZones>,
     pub last_structure: Option<StructureEvent>,
     pub status: Option<StrategyStatus>,
-    pub bar_count_bias: usize,
-    pub bar_count_entry: usize,
+    pub bar_count: usize,
 }
 
 pub struct SmcStrategy {
     config: StrategyConfig,
-    bias_engine: SmcEngine,
-    entry_engine: SmcEngine,
-    bias: Bias,
-    bias_ready: bool,
-    bias_open_time: i64,
-    bias_close_time: i64,
+    engine: SmcEngine,
     active_setup: Option<BullishSetup>,
+    position_block_key: Option<String>,
     last_exit_index: Option<usize>,
     entry_index: usize,
 }
@@ -127,17 +113,12 @@ pub struct SmcStrategy {
 impl SmcStrategy {
     pub fn new(config: StrategyConfig) -> Result<Self, StrategyError> {
         config.validate().map_err(StrategyError::InvalidConfig)?;
-        let bias_engine = SmcEngine::new(config.smc_bias.clone())?;
-        let entry_engine = SmcEngine::new(config.smc_entry.clone())?;
+        let engine = SmcEngine::new(config.smc.clone())?;
         Ok(SmcStrategy {
             config,
-            bias_engine,
-            entry_engine,
-            bias: Bias::Neutral,
-            bias_ready: false,
-            bias_open_time: 0,
-            bias_close_time: 0,
+            engine,
             active_setup: None,
+            position_block_key: None,
             last_exit_index: None,
             entry_index: 0,
         })
@@ -148,89 +129,87 @@ impl SmcStrategy {
     }
 
     pub fn bias(&self) -> Bias {
-        self.bias
+        self.engine.swing_bias()
     }
 
     pub fn bias_ready(&self) -> bool {
-        self.bias_ready
+        self.engine.is_warm()
     }
 
     pub fn active_setup(&self) -> Option<&BullishSetup> {
         self.active_setup.as_ref()
     }
 
-    pub fn entry_engine(&self) -> &SmcEngine {
-        &self.entry_engine
+    pub fn position_block_key(&self) -> Option<&str> {
+        self.position_block_key.as_deref()
     }
 
-    pub fn bias_engine(&self) -> &SmcEngine {
-        &self.bias_engine
+    pub fn engine(&self) -> &SmcEngine {
+        &self.engine
+    }
+
+    pub fn bar_count(&self) -> usize {
+        self.engine.bar_count()
     }
 
     pub fn clear_setup(&mut self) {
         self.active_setup = None;
     }
 
-    pub fn on_bias_candle(&mut self, candle: Candle) -> Result<BiasUpdate, StrategyError> {
-        self.bias_engine.update(candle)?;
-        let ready = self.bias_engine.is_warm();
-        self.bias_ready = ready;
-        if ready {
-            self.bias = self.bias_engine.swing_bias();
-        }
-        self.bias_open_time = candle.open_time;
-        self.bias_close_time = candle.open_time + self.config.bias_timeframe.seconds();
-        Ok(BiasUpdate {
-            bias: self.bias,
-            ready,
-            bar_open_time: self.bias_open_time,
-            bar_close_time: self.bias_close_time,
-        })
-    }
-
-    pub fn bias_eligible_for(&self, entry_open_time: i64) -> bool {
-        self.bias_ready && self.bias_close_time <= entry_open_time
-    }
-
     pub fn on_entry_candle(&mut self, candle: Candle) -> Result<EntryUpdate, StrategyError> {
-        let events = self.entry_engine.update(candle)?;
+        let events = self.engine.update(candle)?;
         self.entry_index = events.index;
-        let mut update = EntryUpdate {
-            bias: self.bias,
-            bias_ready: self.bias_eligible_for(candle.open_time),
-            ..EntryUpdate::default()
-        };
+        let mut update =
+            EntryUpdate { bias: events.swing_bias, bias_ready: self.engine.is_warm(), ..EntryUpdate::default() };
 
-        for mitigated in &events.mitigated_swing_order_blocks {
-            if let Some(setup) = &self.active_setup {
-                if setup.order_block.key() == mitigated.order_block.key() {
-                    update.exits.push(ExitSignal::OrderBlockMitigated { time: mitigated.time, price: mitigated.price });
-                    self.active_setup = None;
-                }
+        let bearish_swing_break = events.swing_structures.iter().find(|event| event.direction.is_bearish()).cloned();
+        if let Some(event) = &bearish_swing_break {
+            if self.active_setup.is_some() {
+                self.active_setup = None;
+                update.note = Some("setup dibatalkan oleh break swing bearish".to_string());
+            }
+            if event.kind == indodax_smc::StructureKind::Choch && self.config.exit_on_bearish_choch {
+                update.exits.push(ExitSignal::BearishChoch { time: event.break_time, level: event.level });
             }
         }
 
-        let bearish_choch = events
-            .swing_structures
+        let bearish_internal_choch = events
+            .internal_structures
             .iter()
             .find(|event| event.direction.is_bearish() && event.kind == indodax_smc::StructureKind::Choch)
             .cloned();
-        if let Some(event) = &bearish_choch {
-            if self.config.exit_on_bearish_choch {
-                update.exits.push(ExitSignal::BearishChoch { time: event.break_time, level: event.level });
-            }
-            if self.active_setup.is_some() {
+        if bearish_internal_choch.is_some() && self.active_setup.is_some() {
+            self.active_setup = None;
+            update.note = Some("setup dibatalkan oleh CHoCH internal bearish".to_string());
+        }
+
+        for mitigated in &events.mitigated_internal_order_blocks {
+            let key = mitigated.order_block.key();
+            if self.active_setup.as_ref().map(|setup| setup.order_block.key()).as_deref() == Some(key.as_str()) {
                 self.active_setup = None;
-                update.note = Some("setup dibatalkan oleh CHoCH bearish".to_string());
+                update.note = Some("setup dibatalkan oleh mitigasi order block".to_string());
+            }
+            if self.position_block_key.as_deref() == Some(key.as_str())
+                && self.config.exit_on_order_block_mitigation
+            {
+                self.position_block_key = None;
+                update.exits.push(ExitSignal::OrderBlockMitigated {
+                    time: mitigated.time,
+                    price: mitigated.price,
+                    key,
+                });
             }
         }
 
-        let bullish_break = events.swing_structures.iter().find(|event| event.direction.is_bullish()).cloned();
-        if let Some(structure) = bullish_break {
-            if let Some(block) = events.new_swing_order_blocks.iter().find(|block| block.bias.is_bullish()) {
-                if let Some(setup) = self.build_setup(block, &structure, &events) {
-                    self.active_setup = Some(setup.clone());
-                    update.new_setup = Some(setup);
+        let bullish_internal_break =
+            events.internal_structures.iter().find(|event| event.direction.is_bullish()).cloned();
+        if let Some(structure) = bullish_internal_break {
+            if events.swing_bias.is_bullish() {
+                if let Some(block) = events.new_internal_order_blocks.iter().find(|block| block.bias.is_bullish()) {
+                    if let Some(setup) = self.build_setup(block, &structure, &events) {
+                        self.active_setup = Some(setup.clone());
+                        update.new_setup = Some(setup);
+                    }
                 }
             }
         }
@@ -257,7 +236,7 @@ impl SmcStrategy {
         }
         let risk_per_unit = entry_price - stop_price;
         let take_profit = entry_price + risk_per_unit * self.config.risk_reward;
-        let zones = self.entry_engine.zones();
+        let zones = self.engine.zones();
         let zone = zones.as_ref().map(|value| value.classify(entry_price));
         Some(BullishSetup {
             order_block: block.clone(),
@@ -283,11 +262,9 @@ impl SmcStrategy {
             update.note = Some(format!("setup kedaluwarsa setelah {age} candle"));
             return;
         }
-        if let Some(close) = Some(events.close) {
-            if close <= setup.stop_price {
-                self.active_setup = None;
-                update.note = Some("harga sudah menembus level stop".to_string());
-            }
+        if events.close <= setup.stop_price {
+            self.active_setup = None;
+            update.note = Some("harga sudah menembus level stop".to_string());
         }
     }
 
@@ -298,11 +275,8 @@ impl SmcStrategy {
         if events.index <= setup.created_index {
             return;
         }
-        if self.config.require_bullish_bias && !self.bias_eligible_for(events.open_time) {
-            return;
-        }
-        if self.config.require_bullish_bias && !self.bias.is_bullish() {
-            update.note = Some("bias 4h belum bullish".to_string());
+        if self.config.require_bullish_swing && !events.swing_bias.is_bullish() {
+            update.note = Some(format!("tren swing {} belum bullish", self.config.timeframe.label()));
             return;
         }
         if let Some(index) = self.last_exit_index {
@@ -311,7 +285,7 @@ impl SmcStrategy {
             }
         }
         if self.config.require_discount_zone {
-            let zones = self.entry_engine.zones();
+            let zones = self.engine.zones();
             let in_discount =
                 zones.map(|value| value.classify(setup.entry_price) == ZoneKind::Discount).unwrap_or(false);
             if !in_discount {
@@ -319,13 +293,14 @@ impl SmcStrategy {
                 return;
             }
         }
-        let candle_low = self.entry_engine.bars().last().map(|bar| bar.low).unwrap_or(Decimal::ZERO);
+        let candle_low = self.engine.bars().last().map(|bar| bar.low).unwrap_or(Decimal::ZERO);
         if candle_low <= setup.stop_price {
             self.active_setup = None;
             update.note = Some("harga melewati stop sebelum limit terisi".to_string());
             return;
         }
         if candle_low <= setup.entry_price {
+            self.position_block_key = Some(setup.order_block.key());
             update.entry = Some(EntryIntent {
                 setup: setup.clone(),
                 fill_price: setup.entry_price,
@@ -338,12 +313,13 @@ impl SmcStrategy {
 
     pub fn register_exit(&mut self, index: usize) {
         self.last_exit_index = Some(index);
+        self.position_block_key = None;
     }
 
     pub fn snapshot(&self) -> StrategySnapshot {
-        let entry_snapshot = self.entry_engine.snapshot();
-        let last_price = self.entry_engine.bars().last().map(|bar| bar.close);
-        let nearest = last_price.and_then(|price| entry_snapshot.nearest_bullish_order_block(price).cloned());
+        let engine_snapshot = self.engine.snapshot();
+        let last_price = self.engine.bars().last().map(|bar| bar.close);
+        let nearest = last_price.and_then(|price| engine_snapshot.nearest_bullish_order_block(price).cloned());
         let distance_percent = match (last_price, &nearest) {
             (Some(price), Some(block)) if price > Decimal::ZERO => {
                 Some(block.distance_to(price) / price * Decimal::from(100))
@@ -352,27 +328,25 @@ impl SmcStrategy {
         };
         let status = self.classify_status(last_price, &nearest);
         StrategySnapshot {
-            bias: self.bias,
-            bias_ready: self.bias_ready,
-            entry_bias: entry_snapshot.swing_bias,
-            internal_bias: entry_snapshot.internal_bias,
+            bias: engine_snapshot.swing_bias,
+            bias_ready: self.engine.is_warm(),
+            internal_bias: engine_snapshot.internal_bias,
             active_setup: self.active_setup.clone(),
             nearest_order_block: nearest,
             last_price,
             distance_percent,
-            zones: entry_snapshot.zones,
-            last_structure: entry_snapshot.last_swing_break,
+            zones: engine_snapshot.zones,
+            last_structure: engine_snapshot.last_swing_break,
             status: Some(status),
-            bar_count_bias: self.bias_engine.bar_count(),
-            bar_count_entry: self.entry_engine.bar_count(),
+            bar_count: self.engine.bar_count(),
         }
     }
 
     fn classify_status(&self, last_price: Option<Decimal>, nearest: &Option<OrderBlock>) -> StrategyStatus {
-        if !self.entry_engine.is_warm() || !self.bias_ready {
+        if !self.engine.is_warm() {
             return StrategyStatus::Warmup;
         }
-        if self.config.require_bullish_bias && !self.bias.is_bullish() {
+        if self.config.require_bullish_swing && !self.bias().is_bullish() {
             return StrategyStatus::BiasBearish;
         }
         if let Some(index) = self.last_exit_index {
@@ -427,13 +401,7 @@ mod tests {
     }
 
     fn test_config() -> StrategyConfig {
-        StrategyConfig {
-            bias_timeframe: Timeframe::H4,
-            entry_timeframe: Timeframe::M15,
-            smc_bias: small_smc(),
-            smc_entry: small_smc(),
-            ..StrategyConfig::default()
-        }
+        StrategyConfig { timeframe: Timeframe::M15, smc: small_smc(), ..StrategyConfig::default() }
     }
 
     fn bar(open_time: i64, open: i64, high: i64, low: i64, close: i64) -> Candle {
@@ -447,8 +415,15 @@ mod tests {
         )
     }
 
-    fn bullish_series(start: i64, step: i64) -> Vec<Candle> {
-        let raw = [
+    fn series(raw: &[(i64, i64, i64, i64)], start: i64, step: i64) -> Vec<Candle> {
+        raw.iter()
+            .enumerate()
+            .map(|(index, values)| bar(start + index as i64 * step, values.0, values.1, values.2, values.3))
+            .collect()
+    }
+
+    fn core_raw() -> Vec<(i64, i64, i64, i64)> {
+        vec![
             (100, 101, 99, 100),
             (100, 102, 100, 101),
             (101, 103, 101, 102),
@@ -458,92 +433,241 @@ mod tests {
             (102, 102, 100, 101),
             (101, 101, 99, 100),
             (100, 106, 100, 106),
-        ];
-        raw.iter()
-            .enumerate()
-            .map(|(index, values)| bar(start + index as i64 * step, values.0, values.1, values.2, values.3))
-            .collect()
+            (105, 105, 100, 101),
+            (101, 106, 98, 105),
+            (105, 107, 102, 106),
+            (106, 108, 105, 107),
+            (107, 107, 104, 105),
+            (105, 106, 103, 104),
+            (105, 111, 105, 109),
+        ]
     }
 
-    fn strategy_with_bullish_bias() -> SmcStrategy {
+    fn core_series() -> Vec<Candle> {
+        series(&core_raw(), 1_700_000_000, 900)
+    }
+
+    fn setup_time() -> i64 {
+        1_700_000_000 + 14 * 900
+    }
+
+    fn setup_key() -> String {
+        format!("Bullish-{}-14", setup_time())
+    }
+
+    fn feed(strategy: &mut SmcStrategy, candles: &[Candle]) -> Vec<EntryUpdate> {
+        candles.iter().map(|candle| strategy.on_entry_candle(*candle).expect("candle")).collect()
+    }
+
+    fn strategy_with_setup() -> (SmcStrategy, Vec<EntryUpdate>) {
         let mut strategy = SmcStrategy::new(test_config()).expect("strategi");
-        for candle in bullish_series(-144_000, 14_400) {
-            strategy.on_bias_candle(candle).expect("bias");
-        }
-        assert!(strategy.bias_ready());
-        assert_eq!(strategy.bias(), Bias::Bullish);
-        strategy
+        let updates = feed(&mut strategy, &core_series());
+        (strategy, updates)
     }
 
     #[test]
-    fn bias_is_not_ready_before_warmup() {
-        let mut strategy = SmcStrategy::new(test_config()).expect("strategi");
-        let update = strategy.on_bias_candle(bar(0, 100, 101, 99, 100)).expect("bias");
-        assert!(!update.ready);
-        assert!(!strategy.bias_eligible_for(100));
-    }
-
-    #[test]
-    fn setup_is_created_after_bullish_break() {
-        let mut strategy = strategy_with_bullish_bias();
-        let mut last = None;
-        for candle in bullish_series(0, 900) {
-            last = Some(strategy.on_entry_candle(candle).expect("entri"));
-        }
-        let update = last.expect("update");
-        let setup = update.new_setup.expect("setup");
-        assert_eq!(setup.order_block.bias, Bias::Bullish);
-        assert_eq!(setup.entry_price, Decimal::from(100));
+    fn setup_is_created_from_internal_order_block_when_swing_bullish() {
+        let (strategy, updates) = strategy_with_setup();
+        let setup_update = &updates[15];
+        let setup = setup_update.new_setup.as_ref().expect("setup pada candle ke-15");
+        assert!(setup.order_block.internal);
+        assert!(setup.structure.internal);
+        assert_eq!(setup.structure.kind, indodax_smc::StructureKind::Bos);
+        assert_eq!(setup.structure.direction, Bias::Bullish);
+        assert_eq!(setup.order_block.key(), setup_key());
+        assert_eq!(setup.order_block.bottom, Decimal::from(103));
+        assert_eq!(setup.order_block.top, Decimal::from(106));
+        assert_eq!(setup.entry_price, Decimal::from(1045) / Decimal::from(10));
         assert!(setup.stop_price < setup.order_block.bottom);
-        assert!(setup.take_profit > setup.entry_price);
-        assert!(strategy.active_setup().is_some());
+        assert_eq!(strategy.bias(), Bias::Bullish);
     }
 
     #[test]
-    fn entry_triggers_when_price_returns_to_zone() {
-        let mut strategy = strategy_with_bullish_bias();
-        for candle in bullish_series(0, 900) {
-            strategy.on_entry_candle(candle).expect("entri");
-        }
-        let trigger = strategy.on_entry_candle(bar(9 * 900, 106, 106, 100, 101)).expect("entri");
-        let intent = trigger.entry.expect("entri terpicu");
-        assert_eq!(intent.fill_price, Decimal::from(100));
-        assert!(intent.setup.take_profit > intent.fill_price);
+    fn entry_is_triggered_when_low_touches_entry() {
+        let (mut strategy, _) = strategy_with_setup();
+        let update =
+            strategy.on_entry_candle(bar(1_700_000_000 + 16 * 900, 107, 108, 104, 105)).expect("candle");
+        let intent = update.entry.as_ref().expect("entry");
+        assert_eq!(intent.fill_price, Decimal::from(1045) / Decimal::from(10));
         assert!(strategy.active_setup().is_none());
+        assert_eq!(strategy.position_block_key(), Some(setup_key().as_str()));
     }
 
     #[test]
-    fn bearish_choch_cancels_setup_and_emits_exit() {
-        let mut strategy = strategy_with_bullish_bias();
-        for candle in bullish_series(0, 900) {
-            strategy.on_entry_candle(candle).expect("entri");
+    fn neutral_swing_produces_no_setup_and_no_entry() {
+        let raw = core_raw();
+        let mut neutral_raw = raw.clone();
+        neutral_raw[7] = (101, 105, 99, 100);
+        let mut strategy = SmcStrategy::new(test_config()).expect("strategi");
+        let updates = feed(&mut strategy, &series(&neutral_raw, 1_700_000_000, 900));
+        assert!(updates.iter().all(|update| update.new_setup.is_none()));
+        assert!(updates.iter().all(|update| update.entry.is_none()));
+        assert_eq!(strategy.bias(), Bias::Neutral);
+    }
+
+    #[test]
+    fn bearish_swing_produces_no_setup_and_no_entry() {
+        let raw = core_raw();
+        let mut bearish = SmcStrategy::new(test_config()).expect("strategi");
+        let mirrored: Vec<(i64, i64, i64, i64)> =
+            raw.iter().map(|values| (200 - values.0, 200 - values.2, 200 - values.1, 200 - values.3)).collect();
+        let mut updates = feed(&mut bearish, &series(&mirrored, 1_700_000_000, 900));
+        updates.push(bearish.on_entry_candle(bar(1_700_000_000 + 16 * 900, 93, 94, 91, 92)).expect("candle"));
+        for (index, update) in updates.iter().enumerate() {
+            if update.new_setup.is_some() || !update.events.internal_structures.is_empty() {
+                println!(
+                    "bearish bar {index}: swing={:?} structs={:?}/{:?} setup={:?}",
+                    update.events.swing_bias,
+                    update
+                        .events
+                        .swing_structures
+                        .iter()
+                        .map(|event| (event.kind, event.direction, event.level))
+                        .collect::<Vec<_>>(),
+                    update
+                        .events
+                        .internal_structures
+                        .iter()
+                        .map(|event| (event.kind, event.direction, event.level))
+                        .collect::<Vec<_>>(),
+                    update.new_setup.as_ref().map(|setup| (setup.entry_price, setup.order_block.key())),
+                );
+            }
         }
-        let update = strategy.on_entry_candle(bar(10 * 900, 106, 106, 97, 98)).expect("entri");
-        assert!(update.exits.iter().any(|exit| matches!(exit, ExitSignal::OrderBlockMitigated { .. })));
+        assert!(updates.iter().all(|update| update.new_setup.is_none()));
+        assert!(updates.iter().all(|update| update.entry.is_none()));
+        assert_eq!(bearish.bias(), Bias::Bearish);
+    }
+
+    #[test]
+    fn swing_bearish_break_cancels_setup_and_emits_choch_exit() {
+        let (mut strategy, _) = strategy_with_setup();
+        let cancel_bar = bar(1_700_000_000 + 16 * 900, 100, 101, 96, 97);
+        let update = strategy.on_entry_candle(cancel_bar).expect("candle");
+        assert!(strategy.active_setup().is_none());
+        assert_eq!(update.note.as_deref(), Some("setup dibatalkan oleh break swing bearish"));
         assert!(update.exits.iter().any(|exit| matches!(exit, ExitSignal::BearishChoch { .. })));
-        assert!(strategy.active_setup().is_none());
     }
 
     #[test]
-    fn entry_requires_bullish_bias() {
+    fn internal_bearish_choch_cancels_setup() {
+        let (mut strategy, _) = strategy_with_setup();
+        let cancel_bar = bar(1_700_000_000 + 16 * 900, 100, 101, 97, 98);
+        let update = strategy.on_entry_candle(cancel_bar).expect("candle");
+        assert!(update
+            .events
+            .internal_structures
+            .iter()
+            .any(|event| { event.direction.is_bearish() && event.kind == indodax_smc::StructureKind::Choch }));
+        assert!(strategy.active_setup().is_none());
+        assert_eq!(update.note.as_deref(), Some("setup dibatalkan oleh CHoCH internal bearish"));
+    }
+
+    #[test]
+    fn mitigated_internal_order_block_cancels_setup_without_position_exit() {
+        let (mut strategy, _) = strategy_with_setup();
+        let cancel_bar = bar(1_700_000_000 + 17 * 900, 104, 105, 102, 103);
+        let update = strategy.on_entry_candle(cancel_bar).expect("candle");
+        assert!(strategy.active_setup().is_none());
+        assert_eq!(update.note.as_deref(), Some("setup dibatalkan oleh mitigasi order block"));
+        assert!(update.exits.is_empty());
+    }
+
+    #[test]
+    fn expired_setup_is_cancelled() {
         let mut config = test_config();
-        config.require_bullish_bias = true;
+        config.max_order_block_age_bars = 0;
         let mut strategy = SmcStrategy::new(config).expect("strategi");
-        for candle in bullish_series(0, 900) {
-            strategy.on_entry_candle(candle).expect("entri");
-        }
-        let update = strategy.on_entry_candle(bar(9 * 900, 106, 106, 100, 101)).expect("entri");
-        assert!(update.entry.is_none());
+        feed(&mut strategy, &core_series());
+        assert!(strategy.active_setup().is_some());
+        let update = strategy.on_entry_candle(bar(1_700_000_000 + 16 * 900, 106, 107, 105, 106)).expect("candle");
+        assert!(strategy.active_setup().is_none());
+        assert_eq!(update.note.as_deref(), Some("setup kedaluwarsa setelah 1 candle"));
+    }
+
+    #[test]
+    fn close_at_or_below_stop_cancels_setup() {
+        let mut config = test_config();
+        config.stop_buffer_atr = Decimal::ZERO;
+        let mut strategy = SmcStrategy::new(config).expect("strategi");
+        feed(&mut strategy, &core_series());
+        let setup = strategy.active_setup().expect("setup");
+        assert_eq!(setup.stop_price, Decimal::from(103));
+        let update = strategy.on_entry_candle(bar(1_700_000_000 + 16 * 900, 104, 104, 103, 103)).expect("candle");
+        assert!(strategy.active_setup().is_none());
+        assert_eq!(update.note.as_deref(), Some("harga sudah menembus level stop"));
+        assert!(update.exits.is_empty());
+    }
+
+    #[test]
+    fn position_order_block_mitigation_emits_exit_signal_after_entry() {
+        let (mut strategy, _) = strategy_with_setup();
+        strategy.on_entry_candle(bar(1_700_000_000 + 16 * 900, 107, 108, 104, 105)).expect("entri");
+        assert_eq!(strategy.position_block_key(), Some(setup_key().as_str()));
+        let update = strategy.on_entry_candle(bar(1_700_000_000 + 17 * 900, 104, 105, 102, 103)).expect("candle");
+        let signal = update
+            .exits
+            .iter()
+            .find_map(|exit| match exit {
+                ExitSignal::OrderBlockMitigated { key, price, time } => Some((key.clone(), *price, *time)),
+                _ => None,
+            })
+            .expect("sinyal mitigasi posisi");
+        assert_eq!(signal.0, setup_key());
+        assert_eq!(strategy.position_block_key(), None);
+    }
+
+    #[test]
+    fn mitigation_of_other_setup_block_does_not_emit_position_exit() {
+        let (mut strategy, _) = strategy_with_setup();
+        strategy.on_entry_candle(bar(1_700_000_000 + 16 * 900, 107, 108, 104, 105)).expect("entri");
+        assert!(strategy.position_block_key().is_some());
+        let updates = vec![
+            strategy.on_entry_candle(bar(1_700_000_000 + 17 * 900, 105, 106, 104, 105)).expect("candle"),
+            strategy.on_entry_candle(bar(1_700_000_000 + 18 * 900, 105, 112, 104, 105)).expect("candle"),
+            strategy.on_entry_candle(bar(1_700_000_000 + 19 * 900, 105, 114, 104, 112)).expect("candle"),
+        ];
+        let new_setup = updates.last().expect("update").new_setup.as_ref().expect("setup baru");
+        assert_ne!(new_setup.order_block.key(), setup_key());
+        assert_eq!(new_setup.order_block.top, Decimal::from(108));
+        assert_eq!(new_setup.order_block.bottom, Decimal::from(104));
+        let final_update = strategy.on_entry_candle(bar(1_700_000_000 + 20 * 900, 104, 105, 103, 104)).expect("candle");
+        assert!(strategy.active_setup().is_none());
+        assert_eq!(final_update.note.as_deref(), Some("setup dibatalkan oleh mitigasi order block"));
+        assert!(final_update.exits.is_empty());
+        assert_eq!(strategy.position_block_key(), Some(setup_key().as_str()));
+    }
+
+    #[test]
+    fn swing_bearish_choch_emits_exit_signal() {
+        let (mut strategy, _) = strategy_with_setup();
+        strategy.on_entry_candle(bar(1_700_000_000 + 16 * 900, 107, 108, 104, 105)).expect("entri");
+        let update = strategy.on_entry_candle(bar(1_700_000_000 + 17 * 900, 100, 101, 96, 97)).expect("candle");
+        assert!(update.exits.iter().any(|exit| matches!(exit, ExitSignal::BearishChoch { .. })));
+    }
+
+    #[test]
+    fn entry_requires_bullish_swing_even_with_setup() {
+        let mut config = test_config();
+        config.require_bullish_swing = true;
+        let mut strategy = SmcStrategy::new(config).expect("strategi");
+        let mut raw = core_raw();
+        raw[7] = (101, 105, 99, 100);
+        let updates = feed(&mut strategy, &series(&raw, 1_700_000_000, 900));
+        assert!(updates.iter().all(|update| update.entry.is_none()));
     }
 
     #[test]
     fn snapshot_reports_status_and_distance() {
-        let mut strategy = strategy_with_bullish_bias();
-        for candle in bullish_series(0, 900) {
-            strategy.on_entry_candle(candle).expect("entri");
+        let mut strategy = SmcStrategy::new(test_config()).expect("strategi");
+        for (index, raw) in core_raw().iter().take(10).enumerate() {
+            strategy
+                .on_entry_candle(bar(1_700_000_000 + index as i64 * 900, raw.0, raw.1, raw.2, raw.3))
+                .expect("candle");
         }
         let snapshot = strategy.snapshot();
         assert_eq!(snapshot.bias, Bias::Bullish);
+        assert_eq!(snapshot.bar_count, 10);
         assert!(snapshot.nearest_order_block.is_some());
         assert!(snapshot.distance_percent.is_some());
         assert!(snapshot.status.is_some());

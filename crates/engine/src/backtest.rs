@@ -104,13 +104,13 @@ struct OpenPosition {
     partial_taken: bool,
     opened_at: i64,
     fees: Decimal,
+    order_block_key: Option<String>,
 }
 
 pub struct BacktestRequest {
     pub pairs: Vec<String>,
     pub instruments: HashMap<String, Instrument>,
-    pub entry_candles: HashMap<String, Vec<Candle>>,
-    pub bias_candles: HashMap<String, Vec<Candle>>,
+    pub candles: HashMap<String, Vec<Candle>>,
     pub config: EngineConfig,
     pub initial_equity_idr: Decimal,
     pub start_time: i64,
@@ -124,13 +124,6 @@ pub fn run_backtest(request: &BacktestRequest) -> Result<BacktestReport, EngineE
             .insert(pair.clone(), SmcStrategy::new(request.config.strategy.clone()).map_err(EngineError::Strategy)?);
     }
 
-    let mut bias_series: HashMap<String, Vec<Candle>> = HashMap::new();
-    for pair in &request.pairs {
-        let mut candles = request.bias_candles.get(pair).cloned().unwrap_or_default();
-        candles.sort_by_key(|candle| candle.open_time);
-        bias_series.insert(pair.clone(), candles);
-    }
-
     let mut equity = request.initial_equity_idr;
     let mut curve: Vec<(i64, Decimal)> = Vec::new();
     let mut trades: Vec<BacktestTrade> = Vec::new();
@@ -141,7 +134,7 @@ pub fn run_backtest(request: &BacktestRequest) -> Result<BacktestReport, EngineE
 
     let mut timeline: Vec<(i64, String)> = Vec::new();
     for pair in &request.pairs {
-        for candle in request.entry_candles.get(pair).into_iter().flatten() {
+        for candle in request.candles.get(pair).into_iter().flatten() {
             if candle.open_time <= request.end_time {
                 timeline.push((candle.open_time, pair.clone()));
             }
@@ -149,13 +142,11 @@ pub fn run_backtest(request: &BacktestRequest) -> Result<BacktestReport, EngineE
     }
     timeline.sort();
 
-    let mut bias_cursor: HashMap<String, usize> = HashMap::new();
-
     let candles_by_pair: HashMap<String, Vec<Candle>> = request
         .pairs
         .iter()
         .map(|pair| {
-            let mut candles = request.entry_candles.get(pair).cloned().unwrap_or_default();
+            let mut candles = request.candles.get(pair).cloned().unwrap_or_default();
             candles.sort_by_key(|candle| candle.open_time);
             (pair.clone(), candles)
         })
@@ -175,30 +166,7 @@ pub fn run_backtest(request: &BacktestRequest) -> Result<BacktestReport, EngineE
             continue;
         };
         let candle = candles[index];
-        let timeframe_end = candle.open_time + request.config.strategy.entry_timeframe.seconds();
-
-        let bias_window = request.config.strategy.bias_timeframe.seconds();
-        let bias_len = bias_series.get(pair).map(Vec::len).unwrap_or(0);
-        let mut cursor = bias_cursor.get(pair).copied().unwrap_or(0);
-        while cursor < bias_len {
-            let ready = bias_series
-                .get(pair)
-                .and_then(|series| series.get(cursor))
-                .map(|bias_candle| bias_candle.open_time + bias_window <= candle.open_time)
-                .unwrap_or(false);
-            if !ready {
-                break;
-            }
-            if let (Some(strategy), Some(series)) = (strategies.get_mut(pair), bias_series.get(pair)) {
-                if let Some(bias_candle) = series.get(cursor) {
-                    if let Err(error) = strategy.on_bias_candle(*bias_candle) {
-                        warnings.push(format!("{pair}: {error}"));
-                    }
-                }
-            }
-            cursor += 1;
-        }
-        bias_cursor.insert(pair.clone(), cursor);
+        let timeframe_end = candle.open_time + request.config.strategy.timeframe.seconds();
 
         if candle.open_time > request.end_time {
             continue;
@@ -224,6 +192,7 @@ pub fn run_backtest(request: &BacktestRequest) -> Result<BacktestReport, EngineE
                 Some(value) => value,
                 None => continue,
             };
+            let position_block_key = position.order_block_key.clone();
             let monitor_config = MonitorConfig {
                 partial: request.config.strategy.partial_take_profit,
                 trailing: request.config.strategy.trailing,
@@ -290,13 +259,8 @@ pub fn run_backtest(request: &BacktestRequest) -> Result<BacktestReport, EngineE
 
             let planned: Option<(String, Decimal)> = match outcome.exit {
                 Some(action) => Some((action.reason().to_string(), action.price())),
-                None => update.exits.first().map(|signal| {
-                    let reason = match signal {
-                        indodax_strategy::ExitSignal::BearishChoch { .. } => "CHoCH_BEARISH",
-                        indodax_strategy::ExitSignal::OrderBlockMitigated { .. } => "ORDER_BLOCK_MITIGATED",
-                    };
-                    (reason.to_string(), candle.close)
-                }),
+                None => monitor::signal_exit_reason(&update, position_block_key.as_deref(), &request.config.strategy)
+                    .map(|(reason, price)| (reason.to_string(), price)),
             };
 
             if let Some((reason, price)) = planned {
@@ -389,6 +353,7 @@ pub fn run_backtest(request: &BacktestRequest) -> Result<BacktestReport, EngineE
                 partial_taken: false,
                 opened_at: candle.open_time,
                 fees: size.notional_idr * instrument.fee_maker(),
+                order_block_key: Some(intent.setup.order_block.key()),
             },
         );
         curve.push((timeframe_end * 1000, equity));
@@ -451,76 +416,125 @@ mod tests {
         }
     }
 
-    fn synthetic_pair(start: i64, count: usize) -> Vec<Candle> {
-        let mut candles = Vec::new();
-        let mut price = 1_000_000_i64;
-        for index in 0..count {
+    fn core_raw() -> Vec<(i64, i64, i64, i64)> {
+        vec![
+            (100, 101, 99, 100),
+            (100, 102, 100, 101),
+            (101, 103, 101, 102),
+            (102, 104, 102, 103),
+            (103, 105, 103, 104),
+            (104, 103, 101, 102),
+            (102, 102, 100, 101),
+            (101, 101, 99, 100),
+            (100, 106, 100, 106),
+            (105, 105, 100, 101),
+            (101, 106, 98, 105),
+            (105, 107, 102, 106),
+            (106, 108, 105, 107),
+            (107, 107, 104, 105),
+            (105, 106, 103, 104),
+            (105, 111, 105, 109),
+            (107, 108, 104, 105),
+            (104, 105, 102, 103),
+        ]
+    }
+
+    fn scale(value: i64) -> i64 {
+        value * 10_000
+    }
+
+    fn core_candles(start: i64) -> Vec<Candle> {
+        core_raw()
+            .iter()
+            .enumerate()
+            .map(|(index, values)| {
+                Candle::new(
+                    start + index as i64 * Timeframe::M15.seconds(),
+                    Decimal::from(scale(values.0)),
+                    Decimal::from(scale(values.1)),
+                    Decimal::from(scale(values.2)),
+                    Decimal::from(scale(values.3)),
+                    Decimal::from(10),
+                )
+            })
+            .collect()
+    }
+
+    fn request_with(candles: Vec<Candle>, start_time: i64, end_time: i64) -> BacktestRequest {
+        let mut instruments = HashMap::new();
+        instruments.insert("btcidr".to_string(), instrument());
+        let mut series = HashMap::new();
+        series.insert("btcidr".to_string(), candles);
+        let strategy = StrategyConfig {
+            smc: indodax_smc::SmcConfig {
+                swing_length: 3,
+                internal_length: 2,
+                atr_length: 3,
+                ..indodax_smc::SmcConfig::default()
+            },
+            ..StrategyConfig::default()
+        };
+        BacktestRequest {
+            pairs: vec!["btcidr".to_string()],
+            instruments,
+            candles: series,
+            config: EngineConfig { mode: Mode::Backtest, strategy, ..EngineConfig::default() },
+            initial_equity_idr: Decimal::from(10_000_000),
+            start_time,
+            end_time,
+        }
+    }
+
+    #[test]
+    fn position_exits_when_its_order_block_is_mitigated() {
+        let start = 1_700_000_000;
+        let request = request_with(core_candles(start), start, start + 17 * 900 + 1);
+        let report = run_backtest(&request).expect("backtest");
+        assert_eq!(report.trades.len(), 1, "satu transaksi diharapkan: {:?}", report.trades);
+        let trade = &report.trades[0];
+        assert_eq!(trade.entry_time, start + 16 * 900);
+        assert_eq!(trade.exit_reason, "ORDER_BLOCK_MITIGATED");
+        assert!(trade.pnl_idr < Decimal::ZERO);
+        assert!(report.warnings.is_empty(), "peringatan tak terduga: {:?}", report.warnings);
+    }
+
+    #[test]
+    fn future_candles_beyond_end_time_do_not_change_report() {
+        let start = 1_700_000_000;
+        let end_time = start + 17 * 900 + 1;
+        let request = request_with(core_candles(start), start, end_time);
+        let baseline = run_backtest(&request).expect("backtest");
+
+        let mut extended = core_candles(start);
+        let mut price = 1_050_000_i64;
+        for index in 18..40 {
             let open = price;
-            let close = price + if index % 5 == 0 { 6_000 } else { -2_000 };
-            let high = open.max(close) + 3_000;
-            let low = open.min(close) - 3_000;
-            candles.push(Candle::new(
-                start + index as i64 * Timeframe::M15.seconds(),
+            let close = price + 70_000;
+            extended.push(Candle::new(
+                start + index as i64 * 900,
                 Decimal::from(open),
-                Decimal::from(high),
-                Decimal::from(low),
+                Decimal::from(close + 10_000),
+                Decimal::from(open - 10_000),
                 Decimal::from(close),
                 Decimal::from(10),
             ));
             price = close;
         }
-        candles
+        let request = request_with(extended, start, end_time);
+        let extended_report = run_backtest(&request).expect("backtest");
+        assert_eq!(baseline.to_csv().expect("csv"), extended_report.to_csv().expect("csv"));
+        assert_eq!(baseline.final_equity_idr, extended_report.final_equity_idr);
+        assert_eq!(baseline.trades.len(), extended_report.trades.len());
     }
 
     #[test]
-    fn backtest_produces_report_without_panicking() {
-        let entry = synthetic_pair(1_700_000_000, 600);
-        let mut bias = Vec::new();
-        let mut price = 1_000_000_i64;
-        for index in 0..120 {
-            let open = price;
-            let close = price + 15_000;
-            bias.push(Candle::new(
-                1_699_900_000 + index as i64 * Timeframe::H4.seconds(),
-                Decimal::from(open),
-                Decimal::from(open + 20_000),
-                Decimal::from(open - 5_000),
-                Decimal::from(close).max(Decimal::from(open)),
-                Decimal::from(100),
-            ));
-            price = close;
-        }
-        let mut instruments = HashMap::new();
-        instruments.insert("btcidr".to_string(), instrument());
-        let mut entry_candles = HashMap::new();
-        entry_candles.insert("btcidr".to_string(), entry);
-        let mut bias_candles = HashMap::new();
-        bias_candles.insert("btcidr".to_string(), bias);
-        let config =
-            EngineConfig { mode: Mode::Backtest, strategy: StrategyConfig::default(), ..EngineConfig::default() };
-        let request = BacktestRequest {
-            pairs: vec!["btcidr".to_string()],
-            instruments,
-            entry_candles,
-            bias_candles,
-            config,
-            initial_equity_idr: Decimal::from(10_000_000),
-            start_time: 1_700_000_000 + 300_000,
-            end_time: 1_700_000_000 + 530_000,
-        };
+    fn report_exports_csv_and_keeps_equity_positive() {
+        let start = 1_700_000_000;
+        let candles = core_candles(start);
+        let request = request_with(candles, start, start + 17 * 900 + 1);
         let report = run_backtest(&request).expect("backtest");
-        assert_eq!(report.initial_equity_idr, Decimal::from(10_000_000));
-        assert!(report.final_equity_idr > Decimal::ZERO);
         let csv = report.to_csv().expect("csv");
         assert!(csv.starts_with("pair,entry_time,exit_time"));
-        assert!(report.warnings.is_empty(), "peringatan tak terduga: {:?}", report.warnings);
-        for trade in &report.trades {
-            assert!(
-                trade.entry_time >= request.start_time,
-                "transaksi di luar rentang: {} < {}",
-                trade.entry_time,
-                request.start_time
-            );
-        }
+        assert!(report.final_equity_idr > Decimal::ZERO);
     }
 }

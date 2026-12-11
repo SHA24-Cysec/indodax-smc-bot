@@ -209,7 +209,13 @@ fn draw_finance(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
 fn draw_scanner(frame: &mut Frame<'_>, view: &View<'_>, area: Rect) {
     let focused = view.panel == Panel::Pemindai;
     let rows_data = &view.state.scanner;
-    let header = Row::new(vec!["#", "PAIR", "HARGA", "VOL 24J", "BIAS 4H", "STRUKTUR", "STATUS"])
+    let bias_header = view
+        .state
+        .config_snapshot
+        .get("timeframe")
+        .map(|value| format!("BIAS {value}"))
+        .unwrap_or_else(|| "BIAS".to_string());
+    let header = Row::new(vec!["#", "PAIR", "HARGA", "VOL 24J", bias_header.as_str(), "STRUKTUR", "STATUS"])
         .style(Style::default().fg(MUTED).add_modifier(Modifier::BOLD));
     let mut rows: Vec<Row<'_>> = Vec::new();
     let offset = view.scroll.min(rows_data.len().saturating_sub(1));

@@ -25,13 +25,13 @@ reconnect_max_ms = 30000
 
 [strategy]
 entry_mode = "OB_MID"
-bias_timeframe = "4h"
-entry_timeframe = "15m"
+timeframe = "15m"
 risk_reward = "2"
 stop_buffer_atr = "0.25"
 max_order_block_age_bars = 96
 limit_order_ttl_bars = 8
 require_discount_zone = false
+require_bullish_swing = true
 exit_on_bearish_choch = true
 exit_on_order_block_mitigation = true
 cooldown_bars_after_exit = 4
@@ -69,8 +69,7 @@ entry_order_ttl_bars = 8
 exit_use_market_orders = true
 paper_slippage_percent = "0.05"
 reconcile_on_start = true
-candle_lookback_entry = 600
-candle_lookback_bias = 400
+candle_lookback = 600
 
 [scanner]
 enabled = true

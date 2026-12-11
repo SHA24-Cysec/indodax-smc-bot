@@ -9,8 +9,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExecutionConfig {
-    pub candle_lookback_entry: usize,
-    pub candle_lookback_bias: usize,
+    pub candle_lookback: usize,
     pub initial_equity_idr: Decimal,
     pub tick_interval_ms: u64,
     pub snapshot_interval_ms: u64,
@@ -26,8 +25,7 @@ pub struct ExecutionConfig {
 impl Default for ExecutionConfig {
     fn default() -> Self {
         ExecutionConfig {
-            candle_lookback_entry: 600,
-            candle_lookback_bias: 400,
+            candle_lookback: 600,
             initial_equity_idr: Decimal::from(10_000_000),
             tick_interval_ms: 2_000,
             snapshot_interval_ms: 60_000,
@@ -135,6 +133,10 @@ impl EngineConfig {
 
     pub fn validate(&self) -> Result<(), String> {
         self.strategy.validate()?;
+        let warmup = self.strategy.smc.swing_length + self.strategy.smc.atr_length;
+        if self.execution.candle_lookback <= warmup {
+            return Err(format!("candle_lookback harus lebih besar dari kebutuhan pemanasan engine ({warmup} candle)"));
+        }
         if self.execution.tick_interval_ms < 500 {
             return Err("interval tick minimal 500 ms".to_string());
         }
@@ -165,6 +167,15 @@ mod tests {
         let mut config = EngineConfig::default();
         config.public.requests_per_minute = 300;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn candle_lookback_must_exceed_strategy_warmup() {
+        let mut config = EngineConfig::default();
+        config.execution.candle_lookback = 250;
+        assert!(config.validate().is_err());
+        config.execution.candle_lookback = 251;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

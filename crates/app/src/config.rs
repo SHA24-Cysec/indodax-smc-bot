@@ -53,13 +53,13 @@ pub struct WebsocketSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StrategySection {
     pub entry_mode: String,
-    pub bias_timeframe: String,
-    pub entry_timeframe: String,
+    pub timeframe: String,
     pub risk_reward: String,
     pub stop_buffer_atr: String,
     pub max_order_block_age_bars: usize,
     pub limit_order_ttl_bars: usize,
     pub require_discount_zone: bool,
+    pub require_bullish_swing: bool,
     pub exit_on_bearish_choch: bool,
     pub exit_on_order_block_mitigation: bool,
     pub cooldown_bars_after_exit: usize,
@@ -97,8 +97,7 @@ pub struct ExecutionSection {
     pub exit_use_market_orders: bool,
     pub paper_slippage_percent: String,
     pub reconcile_on_start: bool,
-    pub candle_lookback_entry: usize,
-    pub candle_lookback_bias: usize,
+    pub candle_lookback: usize,
 }
 
 fn default_exclude_stablecoins() -> bool {
@@ -147,22 +146,68 @@ pub fn parse_decimal(value: &str, field: &str) -> Result<Decimal, AppError> {
 }
 
 fn parse_timeframe(value: &str, field: &str) -> Result<Timeframe, AppError> {
-    Timeframe::from_api_value(value)
-        .or_else(|| match value.trim().to_ascii_lowercase().as_str() {
-            "4h" => Some(Timeframe::H4),
-            "15m" => Some(Timeframe::M15),
-            "1h" => Some(Timeframe::H1),
-            "1d" => Some(Timeframe::D1),
-            _ => None,
-        })
-        .ok_or_else(|| AppError::Config(format!("timeframe {field} tidak dikenal: {value}")))
+    let label = value.trim().to_ascii_lowercase();
+    match label.as_str() {
+        "15m" => Ok(Timeframe::M15),
+        "30m" => Ok(Timeframe::M30),
+        "1h" => Ok(Timeframe::H1),
+        "4h" => Ok(Timeframe::H4),
+        "1d" => Ok(Timeframe::D1),
+        _ => Err(AppError::Config(format!(
+            "timeframe {field} tidak didukung: {value}. Nilai yang didukung: 15m, 30m, 1h, 4h, 1d"
+        ))),
+    }
+}
+
+const LEGACY_STRATEGY_KEYS: [&str; 7] = [
+    "bias_timeframe",
+    "entry_timeframe",
+    "candle_lookback_entry",
+    "candle_lookback_bias",
+    "smc_bias",
+    "smc_entry",
+    "require_bullish_bias",
+];
+
+fn find_legacy_keys(value: &toml::Value, path: &str, found: &mut Vec<String>) {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, child) in table {
+                let child_path = if path.is_empty() { key.clone() } else { format!("{path}.{key}") };
+                if LEGACY_STRATEGY_KEYS.contains(&key.as_str()) {
+                    found.push(child_path.clone());
+                }
+                find_legacy_keys(child, &child_path, found);
+            }
+        }
+        toml::Value::Array(items) => {
+            for item in items {
+                find_legacy_keys(item, path, found);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl FileConfig {
     pub fn load(path: &Path) -> Result<Self, AppError> {
         let text = std::fs::read_to_string(path)
             .map_err(|error| AppError::Config(format!("gagal membaca {}: {error}", path.display())))?;
-        toml::from_str(&text).map_err(|error| AppError::Config(format!("config.toml tidak valid: {error}")))
+        Self::from_toml(&text)
+    }
+
+    pub fn from_toml(text: &str) -> Result<Self, AppError> {
+        let document: toml::Value =
+            toml::from_str(text).map_err(|error| AppError::Config(format!("config.toml tidak valid: {error}")))?;
+        let mut legacy = Vec::new();
+        find_legacy_keys(&document, "", &mut legacy);
+        if !legacy.is_empty() {
+            return Err(AppError::Config(format!(
+                "config.toml memuat kunci lama yang sudah tidak didukung: {}. Migrasi: bias_timeframe dan entry_timeframe menjadi timeframe, candle_lookback_entry dan candle_lookback_bias menjadi candle_lookback, smc_bias dan smc_entry menjadi smc, require_bullish_bias menjadi require_bullish_swing",
+                legacy.join(", ")
+            )));
+        }
+        document.try_into().map_err(|error| AppError::Config(format!("config.toml tidak valid: {error}")))
     }
 
     pub fn default_text() -> String {
@@ -175,8 +220,7 @@ impl FileConfig {
 
     pub fn to_engine_config(&self) -> Result<EngineConfig, AppError> {
         let mode = self.mode()?;
-        let bias_timeframe = parse_timeframe(&self.strategy.bias_timeframe, "bias_timeframe")?;
-        let entry_timeframe = parse_timeframe(&self.strategy.entry_timeframe, "entry_timeframe")?;
+        let timeframe = parse_timeframe(&self.strategy.timeframe, "strategy.timeframe")?;
         let entry_mode = EntryMode::from_label(&self.strategy.entry_mode)
             .ok_or_else(|| AppError::Config(format!("mode entry tidak dikenal: {}", self.strategy.entry_mode)))?;
         let partial_take_profit = if self.strategy.partial_tp.enabled {
@@ -200,17 +244,15 @@ impl FileConfig {
             per_coin_risk_percent.insert(pair.to_ascii_lowercase(), parse_decimal(value, "risk.per_coin")?);
         }
         let strategy = StrategyConfig {
-            bias_timeframe,
-            entry_timeframe,
-            smc_bias: indodax_smc::SmcConfig::default(),
-            smc_entry: indodax_smc::SmcConfig::default(),
+            timeframe,
+            smc: indodax_smc::SmcConfig::default(),
             entry_mode,
             stop_buffer_atr: parse_decimal(&self.strategy.stop_buffer_atr, "strategy.stop_buffer_atr")?,
             risk_reward: parse_decimal(&self.strategy.risk_reward, "strategy.risk_reward")?,
             partial_take_profit,
             trailing,
             require_discount_zone: self.strategy.require_discount_zone,
-            require_bullish_bias: true,
+            require_bullish_swing: self.strategy.require_bullish_swing,
             max_order_block_age_bars: self.strategy.max_order_block_age_bars,
             limit_order_ttl_bars: self.strategy.limit_order_ttl_bars,
             exit_on_bearish_choch: self.strategy.exit_on_bearish_choch,
@@ -238,8 +280,7 @@ impl FileConfig {
             block_above_max_total_risk: self.risk.block_above_max_total_risk,
         };
         let execution = ExecutionConfig {
-            candle_lookback_entry: self.execution.candle_lookback_entry,
-            candle_lookback_bias: self.execution.candle_lookback_bias,
+            candle_lookback: self.execution.candle_lookback,
             initial_equity_idr: parse_decimal(&self.execution.initial_equity_idr, "execution.initial_equity_idr")?,
             tick_interval_ms: self.execution.tick_interval_ms,
             snapshot_interval_ms: self.execution.snapshot_interval_ms,
@@ -353,13 +394,13 @@ impl Default for FileConfig {
             },
             strategy: StrategySection {
                 entry_mode: "OB_MID".to_string(),
-                bias_timeframe: "4h".to_string(),
-                entry_timeframe: "15m".to_string(),
+                timeframe: "15m".to_string(),
                 risk_reward: "2".to_string(),
                 stop_buffer_atr: "0.25".to_string(),
                 max_order_block_age_bars: 96,
                 limit_order_ttl_bars: 8,
                 require_discount_zone: false,
+                require_bullish_swing: true,
                 exit_on_bearish_choch: true,
                 exit_on_order_block_mitigation: true,
                 cooldown_bars_after_exit: 4,
@@ -396,8 +437,7 @@ impl Default for FileConfig {
                 exit_use_market_orders: true,
                 paper_slippage_percent: "0.05".to_string(),
                 reconcile_on_start: true,
-                candle_lookback_entry: 600,
-                candle_lookback_bias: 400,
+                candle_lookback: 600,
             },
             scanner: ScannerSection {
                 enabled: true,
@@ -430,15 +470,72 @@ mod tests {
     fn default_configuration_round_trips_through_toml() {
         let config = FileConfig::default();
         let text = toml::to_string_pretty(&config).expect("serialisasi");
-        let parsed: FileConfig = toml::from_str(&text).expect("deserialisasi");
+        let parsed = FileConfig::from_toml(&text).expect("deserialisasi");
         assert_eq!(parsed.mode, "paper");
         assert_eq!(parsed.strategy.entry_mode, "OB_MID");
         let engine = parsed.to_engine_config().expect("konfigurasi engine");
         assert_eq!(engine.mode, Mode::Paper);
         assert_eq!(engine.risk.risk_percent, Decimal::ONE);
         assert_eq!(engine.strategy.risk_reward, Decimal::from(2));
-        assert_eq!(engine.strategy.bias_timeframe, Timeframe::H4);
-        assert_eq!(engine.strategy.entry_timeframe, Timeframe::M15);
+        assert_eq!(engine.strategy.timeframe, Timeframe::M15);
+    }
+
+    #[test]
+    fn legacy_keys_are_rejected_with_migration_message() {
+        for key in [
+            "bias_timeframe",
+            "entry_timeframe",
+            "candle_lookback_entry",
+            "candle_lookback_bias",
+            "smc_bias",
+            "smc_entry",
+            "require_bullish_bias",
+        ] {
+            let mut document: toml::Value =
+                toml::from_str(&toml::to_string_pretty(&FileConfig::default()).expect("serialisasi")).expect("toml");
+            let section = document["strategy"].as_table_mut().expect("tabel strategy");
+            section.insert(key.to_string(), toml::Value::String("15m".to_string()));
+            let text = toml::to_string(&document).expect("toml");
+            let error = FileConfig::from_toml(&text).expect_err("kunci lama harus ditolak");
+            let message = error.to_string();
+            assert!(message.contains(key), "pesan harus menyebut {key}: {message}");
+            assert!(message.contains("Migrasi"), "pesan harus memuat panduan migrasi: {message}");
+        }
+    }
+
+    #[test]
+    fn all_supported_timeframes_are_accepted() {
+        let expected = [
+            ("15m", Timeframe::M15),
+            ("30m", Timeframe::M30),
+            ("1h", Timeframe::H1),
+            ("4h", Timeframe::H4),
+            ("1d", Timeframe::D1),
+        ];
+        for (label, timeframe) in expected {
+            let mut config = FileConfig::default();
+            config.strategy.timeframe = label.to_string();
+            let engine = config.to_engine_config().expect("timeframe didukung");
+            assert_eq!(engine.strategy.timeframe, timeframe);
+        }
+    }
+
+    #[test]
+    fn unsupported_timeframe_is_rejected_with_clear_message() {
+        for label in ["5m", "1w", "240", "1440", ""] {
+            let mut config = FileConfig::default();
+            config.strategy.timeframe = label.to_string();
+            let error = config.to_engine_config().expect_err("timeframe harus ditolak");
+            assert!(error.to_string().contains("tidak didukung"), "pesan tidak jelas untuk {label}: {error}");
+        }
+    }
+
+    #[test]
+    fn candle_lookback_must_exceed_engine_warmup() {
+        let mut config = FileConfig::default();
+        config.execution.candle_lookback = 55;
+        let error = config.to_engine_config().expect_err("lookback harus ditolak");
+        assert!(error.to_string().contains("candle_lookback"), "pesan tidak jelas: {error}");
     }
 
     #[test]
